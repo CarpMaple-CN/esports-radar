@@ -1,4 +1,5 @@
 'use strict';
+const APP_VERSION = 0;
 // 保留空占位符供 Actions 注入。未打包时使用当前公开仓库。
 const GITHUB_RAW_JSON_URL = '';
 const raw = GITHUB_RAW_JSON_URL || 'https://raw.githubusercontent.com/CarpMaple-CN/esports-radar/main/www/data';
@@ -167,3 +168,61 @@ search.oninput=rankList;
 $('#reload').onclick=load;
 window.addEventListener('resize',()=>{if(!pk.hidden)chart?.resize()});
 load();
+
+// APK 内的版本号在构建时写死。远端版本清单不能改变当前安装版本。
+const updateDialog = $('#updater');
+const download = $('#downloadUpdate');
+const repo = new URL(raw).pathname.split('/').slice(1,3).join('/');
+$('#installed').textContent = APP_VERSION ? '电竞雷达 · v'+APP_VERSION : '电竞雷达 · 预览版';
+$('#closeUpdate').onclick = () => updateDialog.close();
+
+async function readVersion(base){
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(),8000);
+  try{
+    const url = base.replace(/\/data$/, '/version.json')+'?t='+Date.now();
+    const res = await fetch(url,{cache:'no-store',signal:controller.signal});
+    if(!res.ok) throw Error('HTTP '+res.status);
+    const info = await res.json();
+    const v = info.version;
+    if(!Number.isSafeInteger(v) || v<0 || typeof info.update_log!=='string')
+      throw Error('无效版本信息');
+    const expected = 'https://github.com/'+repo+'/releases/download/v'+v+'/app-debug.apk';
+    if(v && info.download_url!==expected) throw Error('下载地址与仓库不符');
+    return info;
+  }catch(e){
+    if(controller.signal.aborted) throw Error('Timeout (8s)');
+    throw e;
+  }finally{clearTimeout(timer)}
+}
+
+$('#checkUpdate').onclick = async function(){
+  this.disabled = true;
+  download.hidden = true;
+  download.removeAttribute('href');
+  $('#updateVersion').textContent = $('#installed').textContent;
+  $('#updateTitle').textContent = '正在检查更新';
+  $('#notes').textContent = '正在查询发布版本…';
+  updateDialog.showModal();
+  try{
+    // 同时核对 Raw，避免 CDN 缓存旧版时漏报。
+    const attempts = await Promise.allSettled([readVersion(cdn),readVersion(raw)]);
+    const valid = attempts.filter(r=>r.status==='fulfilled').map(r=>r.value);
+    const errors = attempts.map((r,i)=>r.status==='rejected' ?
+      (i?'Raw':'jsDelivr')+' '+r.reason.message:'').filter(Boolean).join(' · ');
+    if(!valid.length) throw Error(errors);
+    const latest = valid.sort((x,y)=>y.version-x.version)[0];
+    if(latest.version>APP_VERSION){
+      $('#updateTitle').textContent = '发现新版本 v'+latest.version;
+      $('#notes').textContent = (latest.update_log || '常规更新')+'\n\n下载完成后，请打开 APK 确认安装。';
+      download.href = latest.download_url;
+      download.hidden = false;
+    }else{
+      $('#updateTitle').textContent = !latest.version?'尚未发布版本':errors?'暂未发现新版':'已是最新版本';
+      $('#notes').textContent = errors || '当前无需更新。';
+    }
+  }catch(e){
+    $('#updateTitle').textContent = '检查更新失败';
+    $('#notes').textContent = e.message;
+  }finally{this.disabled = false}
+};

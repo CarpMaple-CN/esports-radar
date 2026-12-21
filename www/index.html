@@ -57,6 +57,14 @@ select{min-width:0;width:100%;font-weight:bold;font-size:15px;padding:0 7px}
 .left{text-align:left}.right{text-align:right}
 .left i{margin-left:auto}.right i{background:var(--o)}
 @media(max-width:365px){body{padding-inline:10px}.switch button{padding:0 9px}.stats small{font-size:10px}.stats{font-size:12px}summary{padding:12px 9px}}
+#checkUpdate{display:block;color:var(--c);font-size:13px;padding:5px 0 5px 10px;margin-left:auto}
+#updater{margin:auto;width:min(90vw,380px);padding:22px;background:#191f27;color:#f6f8ff;border:1px solid #365855;border-radius:19px;box-shadow:0 15px 60px #0009}
+#updater::backdrop{background:#05070cce}
+#updater h2{font-size:21px;font-weight:bold;margin:8px 0}
+#notes{white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;color:#c0cad5;line-height:1.65;margin:14px 0}
+#updater button,#downloadUpdate{padding:12px;border-radius:10px;background:#303742}
+#downloadUpdate{background:var(--c);color:#092521;font-weight:bold;text-align:center;flex:1}
+#downloadUpdate[hidden]{display:none}
 </style>
 <script defer src="echarts.min.js"></script>
 <script defer src="app.js"></script>
@@ -66,6 +74,14 @@ select{min-width:0;width:100%;font-weight:bold;font-size:15px;padding:0 7px}
 <div class="switch flex"><button aria-pressed="true">CS2</button><button aria-pressed="false">Valorant</button></div>
 <div class="flex items-center"><span id="time"></span><button id="reload" aria-label="刷新数据" class="grid place-items-center"><svg viewBox="0 0 24 24"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7"/></svg></button></div>
 </header>
+<div class="flex items-center justify-between"><small id="installed"></small><button id="checkUpdate">检查更新 ↓</button></div>
+<dialog id="updater" aria-labelledby="updateTitle">
+<small class="cyan" id="updateVersion"></small>
+<h2 id="updateTitle"></h2>
+<p id="notes" role="status"></p>
+<div class="flex gap-2"><button id="closeUpdate">关闭</button>
+<a id="downloadUpdate" hidden rel="noopener noreferrer">立即下载更新</a></div>
+</dialog>
 <main>
 <div class="hero">
 <svg viewBox="0 0 160 90" aria-hidden="true">
