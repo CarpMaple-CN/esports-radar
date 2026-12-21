@@ -1,0 +1,60 @@
+name: Build APK
+on:
+  push:
+    branches: ['**']
+    paths-ignore:
+      - 'www/data/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK packages
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
+      - name: Install Capacitor
+        run: npm ci
+      - name: Set online data source for this APK
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const file = 'www/app.js';
+          const js = fs.readFileSync(file, 'utf8');
+          const key = "const GITHUB_RAW_JSON_URL = '';";
+          const url = 'https://raw.githubusercontent.com/' + process.env.GITHUB_REPOSITORY
+            + '/refs/heads/' + process.env.DEFAULT_BRANCH + '/www/data';
+          if (!js.includes(key)) throw Error('Missing data URL placeholder');
+          fs.writeFileSync(file, js.replace(key, () => 'const GITHUB_RAW_JSON_URL = ' + JSON.stringify(url) + ';'));
+          NODE
+          node --check www/app.js
+      - name: Generate Android project and sync web assets
+        run: |
+          npx --no-install cap add android
+          npx --no-install cap sync android
+      - name: Assemble debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: esports-radar-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
