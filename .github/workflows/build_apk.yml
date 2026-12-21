@@ -38,7 +38,7 @@ jobs:
           const js = fs.readFileSync(file, 'utf8');
           const key = "const GITHUB_RAW_JSON_URL = '';";
           const url = 'https://raw.githubusercontent.com/' + process.env.GITHUB_REPOSITORY
-            + '/refs/heads/' + process.env.DEFAULT_BRANCH + '/www/data';
+            + '/' + process.env.DEFAULT_BRANCH + '/www/data';
           if (!js.includes(key)) throw Error('Missing data URL placeholder');
           fs.writeFileSync(file, js.replace(key, () => 'const GITHUB_RAW_JSON_URL = ' + JSON.stringify(url) + ';'));
           NODE
@@ -47,11 +47,21 @@ jobs:
         run: |
           npx --no-install cap add android
           npx --no-install cap sync android
+      - name: Ensure INTERNET permission
+        run: |
+          manifest=android/app/src/main/AndroidManifest.xml
+          if ! grep -Eq '<uses-permission[[:space:]]+android:name="android.permission.INTERNET"' "$manifest"; then
+            sed -i '/<\/manifest>/i\    <uses-permission android:name="android.permission.INTERNET" />' "$manifest"
+          fi
+          grep -F 'android.permission.INTERNET' "$manifest"
       - name: Assemble debug APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
+      - name: Verify INTERNET in final APK
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions android/app/build/outputs/apk/debug/app-debug.apk | grep -F "name='android.permission.INTERNET'"
       - uses: actions/upload-artifact@v6
         with:
           name: esports-radar-debug
