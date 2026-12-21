@@ -1,6 +1,8 @@
 'use strict';
-// 填写目录，例如 https://raw.githubusercontent.com/OWNER/REPO/main/www/data
+// 保留空占位符供 Actions 注入。未打包时使用当前公开仓库。
 const GITHUB_RAW_JSON_URL = '';
+const raw = GITHUB_RAW_JSON_URL || 'https://raw.githubusercontent.com/CarpMaple-CN/esports-radar/main/www/data';
+const cdn = raw.replace(/^https:\/\/raw\.githubusercontent\.com\/([^/]+\/[^/]+)\/(?:refs\/heads\/)?/, 'https://cdn.jsdelivr.net/gh/$1@');
 const $ = s => document.querySelector(s);
 const games = [...document.querySelectorAll('.switch button')];
 const tabs = [...document.querySelectorAll('nav button')];
@@ -89,7 +91,8 @@ async function read(url,g,online){
   const controller = new AbortController();
   const timer = setTimeout(()=>controller.abort(),8000);
   try{
-    const res = await fetch(url,{signal:controller.signal,cache:'no-store'});
+    const res = await fetch(online ? url+'?t='+Date.now() : url,
+      {signal:controller.signal,cache:'no-store'});
     if(!res.ok) throw Error('HTTP '+res.status);
     const d = await res.json(), rows = d.players;
     if(!Number.isFinite(Date.parse(d.last_updated)) || (online && d.is_demo) ||
@@ -99,35 +102,49 @@ async function read(url,g,online){
         axes[g].every(([k])=>Number.isFinite(p[k]) && p[k]>=0)) ||
       new Set(rows.map(p=>String(p.id))).size!==rows.length) throw Error('数据格式不完整');
     return d;
+  }catch(e){
+    if(controller.signal.aborted) throw Error('Timeout (8s)');
+    if(e instanceof SyntaxError) throw Error('JSON 解析失败');
+    if(e instanceof TypeError) throw Error('Network Error ('+e.message+')');
+    throw e;
   }finally{clearTimeout(timer)}
 }
 async function load(){
   const id = ++serial, g = game, file = g+'_players.json';
-  const base = GITHUB_RAW_JSON_URL.replace(/\/+$/,'');
-  const paths = [];
-  if(base) paths.push([base+'/'+file,'在线']);
-  paths.push(['data/'+file,'内置']);
+  const errors = [];
+  const paths = [[cdn+'/'+file,'jsDelivr',true],[raw+'/'+file,'Raw',true],
+    ['data/'+file,'内置',false]];
   if(g==='cs2') paths.push(['data/cs2_demo.json','演示']);
   $('#reload').disabled = true;
   source = '正在刷新…';
   render();
-  for(const [url,kind] of paths){
+  let loaded = false;
+  for(const [url,kind,online] of paths){
     let d;
-    try{ d = await read(url,g,kind==='在线'); }
-    catch(e){console.warn(url,e); if(id!==serial)return; continue}
+    $('#status').textContent = [...errors,'正在读取 '+kind+'…'].join(' · ');
+    try{ d = await read(url,g,online); }
+    catch(e){
+      if(id!==serial)return;
+      console.warn(url,e);
+      errors.push(kind+' '+e.message);
+      if(errors.length===2 && errors.every(x=>x.endsWith('HTTP 404')))
+        errors.unshift((g==='cs2'?'CS2':'Valorant')+' 正式数据未找到');
+      continue;
+    }
     if(id!==serial)return;
     players = d.players.sort((x,y)=>y[power]-x[power] || y.Rating-x.Rating);
     const demo = d.is_demo || kind==='演示';
     const label = demo?'模拟数据':kind+'数据';
-    source = (base && kind!=='在线'?'联网失败 · ':'')+label+' · '+players.length+' 人'+
+    loaded = true;
+    source = [...errors,label].join(' · ')+' · '+players.length+' 人'+
       (demo?'':(' · 近 '+Number(d.period_days||90)+' 天'));
-    $('#status').classList.toggle('orange',!!demo);
+    $('#status').classList.toggle('orange',!!demo || errors.length>0);
     $('#time').innerHTML = (demo?'样本生成':'更新于')+'<br>'+new Date(d.last_updated).toLocaleString('zh-CN',
       {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
     options();
     break;
   }
-  if(source==='正在刷新…')source = players.length?'刷新失败，保留当前数据':'无法读取数据，请重试';
+  if(!loaded)source = [...errors,players.length?'刷新失败，保留当前数据':'无法读取数据，请重试'].join(' · ');
   $('#reload').disabled = false;
   render();
 }
