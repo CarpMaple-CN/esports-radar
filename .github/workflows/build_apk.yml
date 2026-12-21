@@ -1,22 +1,45 @@
 name: Build APK
 on:
   push:
-    branches: ['**']
+    branches: [main]
     paths-ignore:
       - 'www/data/**'
+      - 'www/version.json'
   workflow_dispatch:
+    inputs:
+      update_log:
+        description: '更新说明（留空使用提交标题）'
+        required: false
+        type: string
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: android-publish
+  cancel-in-progress: false
 
 jobs:
   apk:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
         with:
-          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare release metadata
+        env:
+          NOTES: ${{ inputs.update_log }}
+        run: |
+          version=$((1000 + GITHUB_RUN_NUMBER))
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          notes="${NOTES:-$(git log -1 --format=%s)}"
+          jq -n --argjson version "$version" --arg update_log "$notes" \
+            --arg download_url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/app-debug.apk" \
+            '{version:$version, update_log:$update_log, download_url:$download_url}' > www/version.json
+          sed -i "s/^const APP_VERSION = 0;$/const APP_VERSION = $version;/" www/app.js
+          grep -Fx "const APP_VERSION = $version;" www/app.js
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
@@ -47,6 +70,17 @@ jobs:
         run: |
           npx --no-install cap add android
           npx --no-install cap sync android
+          sed -Ei "s/^(\s*)versionCode .*/\1versionCode $VERSION/;s/^(\s*)versionName .*/\1versionName \"$VERSION\"/" android/app/build.gradle
+          grep -E "versionCode $VERSION$" android/app/build.gradle
+      - name: Restore fixed Android signing key
+        env:
+          KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEY" || { echo "::error::Missing ANDROID_KEYSTORE_BASE64"; exit 1; }
+          umask 077
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KEY" | base64 --decode > "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
       - name: Ensure INTERNET permission
         run: |
           manifest=android/app/src/main/AndroidManifest.xml
@@ -59,6 +93,14 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
+      - name: Verify version and signing certificate
+        run: |
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "versionCode='$VERSION'" "$RUNNER_TEMP/badging"
+          digest=$(keytool -exportcert -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
+          "$tools/apksigner" verify --print-certs "$apk" | grep -Fi "certificate SHA-256 digest: $digest"
       - name: Verify INTERNET in final APK
         run: |
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions android/app/build/outputs/apk/debug/app-debug.apk | grep -F "name='android.permission.INTERNET'"
@@ -68,3 +110,28 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Publish APK then update version.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git restore www/app.js
+          git fetch origin main
+          current=$(git show origin/main:www/version.json 2>/dev/null || echo '{"version":0}')
+          if (( $(jq -r .version <<< "$current") >= VERSION )); then
+            echo "Already published or superseded"
+            exit 0
+          fi
+          jq -r .update_log www/version.json > "$RUNNER_TEMP/notes"
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release create "v$VERSION" android/app/build/outputs/apk/debug/app-debug.apk \
+              --target "$GITHUB_SHA" --title "电竞雷达 v$VERSION" --notes-file "$RUNNER_TEMP/notes"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" |
+            jq -e --arg url "$(jq -r .download_url www/version.json)" \
+              '.draft == false and any(.assets[]; .browser_download_url == $url and .size > 0)'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add www/version.json
+          git commit -m "Publish Android v$VERSION" -- www/version.json
+          git pull --rebase origin main
+          git push origin HEAD:main
