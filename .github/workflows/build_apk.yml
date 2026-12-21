@@ -99,8 +99,13 @@ jobs:
           apk=android/app/build/outputs/apk/debug/app-debug.apk
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
           grep -F "versionCode='$VERSION'" "$RUNNER_TEMP/badging"
-          digest=$(keytool -exportcert -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
-          "$tools/apksigner" verify --print-certs "$apk" | grep -Fi "certificate SHA-256 digest: $digest"
+          key="$HOME/.android/debug.keystore"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out "$RUNNER_TEMP/signed.apk" "$apk"
+          keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey -file "$RUNNER_TEMP/signer.der"
+          digest=$(sha256sum "$RUNNER_TEMP/signer.der" | cut -d' ' -f1)
+          "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/signed.apk" > "$RUNNER_TEMP/certs"
+          grep -Fi "$digest" "$RUNNER_TEMP/certs"
+          cp "$RUNNER_TEMP/signed.apk" "$apk"
       - name: Verify INTERNET in final APK
         run: |
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions android/app/build/outputs/apk/debug/app-debug.apk | grep -F "name='android.permission.INTERNET'"
