@@ -1,0 +1,46 @@
+name: Update data
+on:
+  schedule:
+    - cron: '0 0 * * *' # 北京时间 08:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r scraper/requirements.txt
+      - name: Fetch both games
+        id: fetch
+        continue-on-error: true
+        run: python scraper/fetch_data.py
+      - name: Commit successful updates
+        run: |
+          for file in www/data/meta.json www/data/{cs2,valorant}_players.json www/data/{cs2,valorant}/*.json; do
+            if [[ -f "$file" ]]; then git add -- "$file"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No data changes"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update esports player data"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+      - name: Report incomplete fetch
+        if: steps.fetch.outcome == 'failure'
+        run: |
+          echo "::error::At least one source failed. Successful updates were processed separately."
+          exit 1
