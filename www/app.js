@@ -33,7 +33,7 @@ const axes = {
 };
 let game = 'cs2', players = [], chart, serial = 0, source = '';
 const esc = text => String(text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
-const value = (p,k) => p[k].toFixed(['ACS','ADR','KAST','HS%'].includes(k)?1:2) +
+const value = (p,k) => !Number.isFinite(p[k]) ? '--' : p[k].toFixed(['ACS','ADR','KAST','HS%'].includes(k)?1:2) +
   (['KAST','HS%'].includes(k)?'%':'');
 const pct = (v,min,max) => Math.min(100,Math.max(0,100*(v-min)/(max-min)));
 function rankList(){
@@ -59,28 +59,36 @@ function draw(){
   if(pk.hidden || pool.length<2) return;
   const pair = selected[game].map(id=>pool.find(p=>String(p.id)===id));
   const dims = axes[game];
+  const shared = dims.filter(([k])=>pair.every(p=>Number.isFinite(p[k])));
   $('#compare').innerHTML = [[power],...dims].map(([k])=>{
     const [x,y] = pair.map(p=>p[k]);
     const side = j=>{
-      const v = pair[j][k], best = k==='DPR'?Math.min(x,y):Math.max(x,y);
+      const v = pair[j][k], comparable = Number.isFinite(x) && Number.isFinite(y);
+      const best = !comparable ? NaN : k==='DPR'?Math.min(x,y):Math.max(x,y);
       return `<div class="${j?'right':'left'}"><b class="${v===best&&x!==y?(j?'orange':'cyan'):''}">${value(pair[j],k)}</b>
-        <div class="bar"><i style="width:${100*v/(Math.max(x,y)||1)}%"></i></div></div>`;
+        <div class="bar"><i style="width:${comparable?100*v/(Math.max(x,y)||1):0}%"></i></div></div>`;
     };
     return `<div class="row">${side(0)}<small>${k===power?'战力值':k==='DPR'?'DPR ↓':k}</small>${side(1)}</div>`;
   }).join('')+'<small>条长按同项较大值折算，彩色数字表示占优。'+(game==='cs2'?'DPR 越低越好。':'')+'</small>';
   $('#hint').textContent = '各维度按评分区间折算，越靠外越强。团队贡献参考 KAST。'+
     (game==='cs2'?'生存按 DPR 反向计算。':'');
-  if(!window.echarts){ $('#chart').textContent='图表加载失败，请查看下方指标'; return; }
+  if(shared.length<dims.length)$('#hint').textContent='雷达图仅比较双方都有的指标，-- 表示缺失。';
+  if(shared.length<3 || !window.echarts){
+    chart?.dispose();chart=null;
+    $('#chart').textContent=shared.length<3?'共同指标不足三项，请查看下方数值':'图表加载失败，请查看下方指标';
+    return;
+  }
+  if(!chart)$('#chart').textContent='';
   chart ??= echarts.init($('#chart'),null,{renderer:'svg'});
   chart.resize();
   chart.setOption({
     animation:false,color:['#49f5df','#ff994f'],
-    radar:{indicator:dims.map(([,name])=>({name,max:100})),radius:'63%',splitNumber:4,
+    radar:{indicator:shared.map(([,name])=>({name,max:100})),radius:'63%',splitNumber:4,
       axisName:{color:'#d7dee7',fontSize:12},axisNameGap:9,
       axisLine:{lineStyle:{color:'#414a54'}},splitLine:{lineStyle:{color:'#39414c'}},
       splitArea:{areaStyle:{color:['#202630','#181e26']}}},
     series:[{type:'radar',symbolSize:5,areaStyle:{opacity:.18},
-      data:pair.map(p=>({name:p.Name,value:dims.map(([k,,lo,hi])=>pct(p[k],lo,hi))}))}]
+      data:pair.map(p=>({name:p.Name,value:shared.map(([k,,lo,hi])=>pct(p[k],lo,hi))}))}]
   },true);
 }
 const memory = new Map();
@@ -139,13 +147,14 @@ function validate(d,g,code,legacy=false,demo=false){
   const rows=d?.players;
   if(!d || !Number.isFinite(stamp(d)) || !!d.is_demo!==demo ||
     (!legacy && (d.game!==g || d.country!==code)) ||
-    !Array.isArray(rows) || !rows.length || rows.length>(code==='GLOBAL'?50:30) ||
+    !Array.isArray(rows) || (!rows.length && (code==='GLOBAL'||d.count!==0)) || rows.length>(code==='GLOBAL'?50:30) ||
     (d.count!=null && d.count!==rows.length) ||
     !rows.every(p=>p && ['number','string'].includes(typeof p.id) && String(p.id).trim() &&
       typeof p.Name==='string' && p.Name.trim() && typeof p.Team==='string' &&
       (code==='GLOBAL'||p.Country===code) &&
       Number.isFinite(p[power]) && p[power]>=0 && p[power]<=100 &&
-      axes[g].every(([k])=>Number.isFinite(p[k]) && p[k]>=0)) ||
+      Number.isFinite(p.Rating) && p.Rating>0 &&
+      axes[g].every(([k])=>p[k]===null || (Number.isFinite(p[k]) && p[k]>=0))) ||
     new Set(rows.map(p=>String(p.id))).size!==rows.length)throw Error('分片格式或地区不符');
   return d;
 }
@@ -180,6 +189,8 @@ async function getJSON(url,signal){
 }
 function showData(d,label){
   current=d;
+  $('#empty').hidden=!d || d.players.length>0;
+  if(!$('#empty').hidden)$('#empty').textContent='本期没有符合条件的选手。';
   players=d?[...d.players].sort((x,y)=>y[power]-x[power]||y.Rating-x.Rating):[];
   source=regions[chosen[game]]+' · '+label+(d?' · '+players.length+' 人':'');
   $('#time').textContent='';
