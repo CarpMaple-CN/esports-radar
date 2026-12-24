@@ -1,6 +1,7 @@
 """Python 3.10+. Percentages are percentage points. Rank by Rating."""
 import json
 import os
+import random
 import re
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VLR = "https://www.vlr.gg/stats/?timespan=90d"
+VLR = "https://www.vlr.gg/stats/?span=90d&sort=rating&dir=desc"
 HLTV = "https://www.hltv.org/stats/players"
 # Field: (zero point, saturation point, weight). Lower DPR is better.
 RULES = {
@@ -41,39 +42,6 @@ def scored(game, player):
     return player
 
 
-def page(session, url):
-    from bs4 import BeautifulSoup
-    response = session.get(url, timeout=25)
-    if response.status_code != 200 or "Just a moment..." in response.text[:1000]:
-        raise RuntimeError(f"HTTP {response.status_code} 请求失败或被拦截 {url}")
-    return BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
-
-
-def top(rows):
-    unique = {p["id"]: p for p in rows}
-    if len(unique) < 50:
-        raise ValueError(f"仅解析到 {len(unique)} 名不同选手，要求 50 名，请检查网页结构或访问限制")
-    return sorted(unique.values(), key=lambda p: -number(p["Rating"]))[:50]
-
-
-def valorant(session):
-    rows = []
-    for tr in page(session, VLR).select("tbody tr"):
-        link = tr.select_one('a[href^="/player/"]')
-        if not link:
-            continue
-        cells = {td["data-col"]: td.get_text(strip=True) for td in tr.select("td[data-col]")}
-        team = link.select_one(".st-pl-country")
-        if not team or team.get_text(strip=True) in ("", "-", "—", "N/A"):
-            continue
-        rows.append({"id": link["href"].split("/")[2],
-                     "Name": link.select_one(".st-pl-name").get_text(strip=True),
-                     "Team": team.get_text(strip=True) if team else "",
-                     "Rating": cells["rating"], "ACS": cells["acs"], "K/D": cells["kd"],
-                     "KAST": cells["kast"], "ADR": cells["adr"], "HS%": cells["hsp"]})
-    return top(rows)
-
-
 def detail(soup):
     labels = {"impact": "Impact", "kills per round": "KPR", "deaths per round": "DPR",
               "damage per round": "ADR", "adr": "ADR", "kast": "KAST",
@@ -93,59 +61,223 @@ def detail(soup):
     return result
 
 
-def cs2(session):
-    end = datetime.now(timezone.utc).date()
-    query = f"?startDate={end - timedelta(days=89)}&endDate={end}&minMapCount=10"
+
+COUNTRIES = {
+    "CN": "中国", "RU": "俄罗斯", "US": "美国", "BR": "巴西", "KR": "韩国",
+    "JP": "日本", "FR": "法国", "DE": "德国", "DK": "丹麦", "SE": "瑞典",
+    "FI": "芬兰", "PL": "波兰", "UA": "乌克兰", "TR": "土耳其", "CA": "加拿大",
+    "GB": "英国", "AU": "澳大利亚", "ES": "西班牙", "ID": "印度尼西亚",
+    "PH": "菲律宾", "TH": "泰国", "MN": "蒙古国", "KZ": "哈萨克斯坦",
+}
+DATA = ROOT / "www/data"
+LIMITS = {"GLOBAL": 50, **dict.fromkeys(COUNTRIES, 30)}
+ALIASES = {"UK": "GB", "EN": "GB", "GB-ENG": "GB", "GB-SCT": "GB", "GB-WLS": "GB"}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def write_json(target, obj):
+    content = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+        temp = Path(f.name)
+    try:
+        temp.write_text(content, encoding="utf8")
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def save(game, rows, demo=False):
+    """Compatibility entry point for generate_demo.py."""
+    if not demo:
+        raise ValueError("正式榜单请运行 main()")
+    write_json(ROOT / "demo/data" / f"{game}_players.json", {
+        "last_updated": now(), "is_demo": True, "source": "synthetic",
+        "period_days": 90, "players": [scored(game, p) for p in rows]})
+
+
+class Client:
+    def __init__(self, session):
+        self.session = session
+        self.started = False
+        self.blocked = False
+
+    def page(self, url):
+        from bs4 import BeautifulSoup
+        if self.blocked:
+            raise RuntimeError("来源已限流或拒绝访问，本轮停止请求")
+        if self.started:
+            time.sleep(random.uniform(1.5, 3.0))
+        self.started = True
+        response = self.session.get(url, timeout=20)
+        self.blocked = response.status_code in (401, 403, 429) or "Just a moment..." in response.text[:1000]
+        if self.blocked or response.status_code != 200:
+            raise RuntimeError(f"HTTP {response.status_code} 请求失败或被拦截 {url}")
+        return BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
+
+
+def country(value):
+    value = value.upper()
+    return ALIASES.get(value, value)
+
+
+def vlr_page(soup):
     rows = []
-    for tr in page(session, HLTV + query).select("tbody tr"):
+    for tr in soup.select("tbody tr"):
+        link = tr.select_one('a[href^="/player/"]')
+        if not link:
+            continue
+        cells = {td["data-col"]: td.get_text(strip=True) for td in tr.select("td[data-col]")}
+        flag = link.select_one(".flag")
+        code = next((c[4:] for c in flag["class"] if c.startswith("mod-")), "") if flag else ""
+        team = link.select_one(".st-pl-country")
+        rows.append({"id": link["href"].split("/")[2], "Country": country(code),
+                     "Name": link.select_one(".st-pl-name").get_text(strip=True),
+                     "Team": (team.get_text(strip=True) if team else "") or "未标注",
+                     **{k: cells.get(col) for k, col in zip(RULES["valorant"],
+                         ("rating", "acs", "kd", "kast", "adr", "hsp"))}})
+    return rows
+
+
+def hltv_page(soup):
+    rows = []
+    for tr in soup.select("tbody tr"):
         link = tr.select_one('a[href^="/stats/players/"]')
         if not link:
             continue
         path = link["href"].split("?")[0]
+        flag = link.parent.select_one("img.flag, img[src*='/flags/']")
+        match = re.search(r"/([a-z]{2})\.(?:svg|gif|png)", flag.get("src", ""), re.I) if flag else None
         team = tr.select_one(".teamCol img, a[href*='/teams/'] img")
         rows.append({"id": path.split("/")[3], "path": path,
+                     "Country": country(match[1]) if match else "",
                      "Name": link.get_text(strip=True),
-                     "Team": (team.get("title") or team.get("alt") or "") if team else "",
+                     "Team": (team.get("title") or team.get("alt")) if team else "未标注",
                      "Rating": tr.select("td")[-1].get_text(strip=True)})
-    players = top(rows)
-    for p in players:
-        time.sleep(2)
-        p.update(detail(page(session, "https://www.hltv.org" + p.pop("path") + query)))
-    return players
+    return rows
 
 
-def save(game, rows, demo=False):
-    expected = 10 if demo else 50
-    if len(rows) != expected or len({p["id"] for p in rows}) != expected:
-        raise ValueError("选手数不符或 ID 重复")
-    players = sorted([scored(game, p) for p in rows], key=lambda p: -p["Rating"])
-    payload = {"last_updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-               "is_demo": demo, "source": "synthetic" if demo else VLR if game == "valorant" else HLTV,
-               "period_days": 90, "players": players}
-    folder = ROOT / ("demo/data" if demo else "www/data")
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"{game}_players.json"
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False, mode="w", encoding="utf-8") as f:
-        temp = Path(f.name)
+def paginate(client, game, url):
+    from urllib.parse import parse_qs, urlsplit
+    key = "page" if game == "valorant" else "offset"
+    parser = vlr_page if game == "valorant" else hltv_page
+    n = 1 if key == "page" else 0
+    seen, last, end = set(), float("inf"), n
+    for _ in range(150):
+        soup = client.page(url + f"&{key}={n}")
+        batch = parser(soup)
+        if not batch or not any(p["Country"] for p in batch):
+            raise ValueError(f"第 {n} 页缺少选手或旗帜")
+        if not {p["id"] for p in batch} - seen:
+            raise ValueError(f"分页重复 {n}")
+        if game == "valorant":
+            for p in batch:
+                rating = number(p["Rating"])
+                if not 0 < rating <= last:
+                    raise ValueError(f"第 {n} 页 Rating 排序异常")
+                last = rating
+        seen.update(p["id"] for p in batch)
+        links = [parse_qs(urlsplit(a["href"]).query).get(key, [""])[0]
+                 for a in soup.select(f'a[href*="{key}="]')]
+        end = max([end] + [int(x) for x in links if x.isdigit()])
+        if key == "page" and n == 1 and len(batch) >= 100 and end == n:
+            raise ValueError("未找到分页链接，不能确认榜单完整")
+        yield batch
+        if n >= end:
+            return
+        n += 1 if key == "page" else len(batch)
+    raise ValueError("分页超过上限")
+
+
+def update(game, client, result):
+    end = datetime.now(timezone.utc).date()
+    query = f"?startDate={end - timedelta(days=89)}&endDate={end}&minMapCount=10"
+    url = VLR if game == "valorant" else HLTV + query
+    groups = {code: {} for code in LIMITS}
+    incomplete = None
     try:
-        temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False,
-                                   separators=(",", ":")), encoding="utf-8")
-        os.replace(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
-    print(f"[{game}] 已保存 {len(players)} 名选手至 {target}")
+        for batch in paginate(client, game, url):
+            for p in batch:
+                groups["GLOBAL"][p["id"]] = p
+                if p["Country"] in COUNTRIES:
+                    groups[p["Country"]][p["id"]] = p
+            if game == "valorant" and all(len(groups[c]) >= k for c, k in LIMITS.items()):
+                break
+    except Exception as exc:
+        incomplete = str(exc)
+        print(f"[{game}] {incomplete}", file=sys.stderr)
+    cache = {}
+    failed = incomplete is not None
+    for code, limit in LIMITS.items():
+        file = DATA / game / f"{code}.json"
+        try:
+            rows = list(groups[code].values())
+            if incomplete and (len(rows) < limit or game == "cs2"):
+                raise ValueError("分页未完成")
+            if not rows or (code == "GLOBAL" and len(rows) < limit):
+                raise ValueError("没有可用选手或全球榜不足 50 人")
+            ranked = sorted(rows, key=lambda p: (-number(p["Rating"]), p["id"]))[:limit]
+            if len(ranked) < limit and file.exists():
+                old = json.loads(file.read_text(encoding="utf8"))
+                if len(old["players"]) > len(ranked):
+                    raise ValueError("样本不足且少于旧榜，保留旧榜")
+            players = []
+            for row in ranked:
+                pid = row["id"]
+                if pid not in cache:
+                    p = row.copy()
+                    if game == "cs2":
+                        p.update(detail(client.page("https://www.hltv.org" + p.pop("path") + query)))
+                    cache[pid] = scored(game, p)
+                players.append(cache[pid])
+            payload = {"game": game, "country": code, "last_updated": now(),
+                       "source": url, "period_days": 90, "is_demo": False,
+                       "limit": limit, "count": len(players), "players": players}
+            write_json(file, payload)
+            result[code] = "updated"
+            print(f"[{game}/{code}] {len(players)}/{limit}")
+            if code == "GLOBAL":
+                write_json(DATA / f"{game}_players.json", payload)
+        except Exception as exc:
+            failed = True
+            result.setdefault(code, "stale" if file.exists() else "missing")
+            print(f"[{game}/{code}] {exc}，跳过未完成的写入", file=sys.stderr)
+    return failed
+
+
+def metadata(status):
+    meta = {"last_updated": now(), "countries": COUNTRIES, "games": {}}
+    for game in RULES:
+        items = meta["games"][game] = {}
+        for code in LIMITS:
+            path = f"{game}/{code}.json"
+            entry = items[code] = {"status": "missing", "last_updated": None, "count": 0}
+            try:
+                old = json.loads((DATA / path).read_text(encoding="utf8"))
+                entry.update(status=status[game].get(code, "stale"), path=path,
+                             last_updated=old["last_updated"], count=len(old["players"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    write_json(DATA / "meta.json", meta)
 
 
 def main():
     from curl_cffi import requests
+    status = {g: {} for g in RULES}
+    if not (DATA / "meta.json").exists():
+        metadata(status)
     failed = False
-    for game, fetch in (("valorant", valorant), ("cs2", cs2)):
+    for game in RULES:
         try:
             with requests.Session(impersonate="chrome") as session:
-                save(game, fetch(session))
+                failed |= update(game, Client(session), status[game])
         except Exception as exc:
             failed = True
-            print(f"[{game}] 更新失败，未覆盖旧文件。{type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"[{game}] {exc}", file=sys.stderr)
+    metadata(status)
     return int(failed)
 
 
