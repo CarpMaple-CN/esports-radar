@@ -14,7 +14,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -27,7 +27,7 @@ jobs:
         run: python scraper/fetch_data.py
       - name: Commit successful updates
         run: |
-          for file in www/data/{cs2,valorant}_players.json; do
+          for file in www/data/meta.json www/data/{cs2,valorant}_players.json www/data/{cs2,valorant}/*.json; do
             if [[ -f "$file" ]]; then git add -- "$file"; fi
           done
           if git diff --cached --quiet; then
