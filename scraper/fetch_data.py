@@ -1,5 +1,9 @@
 """Python 3.10+. Percentages are percentage points. Rank by Rating."""
+import argparse
 import json
+import logging
+import math
+from decimal import Decimal, InvalidOperation
 import os
 import random
 import re
@@ -23,22 +27,53 @@ RULES = {
 }
 
 
-def number(value):
-    return float(str(value).strip().rstrip("%"))
+def safe_float(val, default=None):
+    try:
+        text = str(val).strip().removesuffix("%").strip()
+        n = float(text)
+        return n if math.isfinite(n) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def safe_int(val, default=None):
+    try:
+        n = Decimal(str(val).strip().removesuffix("%").strip())
+        if n.is_finite() and n.adjusted() < 19 and n == n.to_integral_value():
+            return int(n)
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        pass
+    return default
+
+
+def valid_rating(player, page):
+    rating = safe_float(player.get("Rating"))
+    if (rating is None or not 0 < rating <= 10 or not player.get("id")
+            or not player.get("Name") or player["Name"] in ("-", "--", "N/A", "—")):
+        logging.warning("跳过选手 name=%s country=%s page=%s id=%s Rating=%r",
+                        player.get("Name") or "未知", player.get("Country") or "未知",
+                        page, player.get("id"), player.get("Rating"))
+        return False
+    player["Rating"] = rating
+    if not player.get("Team") or player["Team"] in ("-", "--", "N/A", "—"):
+        player["Team"] = "未标注"
+    return True
 
 
 def scored(game, player):
-    score = 0
-    for field in ("Name", "Team"):
-        if player[field].strip() in ("", "-", "—", "N/A"):
-            raise ValueError(f"缺少 {field}，{player}")
+    score = weights = 0
     for key, (low, high, weight) in RULES[game].items():
-        v = player[key] = number(player[key])
+        v = safe_float(player.get(key))
         limit = 100 if key in ("HS%", "KAST") else 1000 if key in ("ADR", "ACS") else 10
-        if not 0 <= v <= limit or (v == 0 and key != "HS%"):
-            raise ValueError(f"{player['Name']} 的 {key} 异常 {v}")
+        if v is None or not 0 <= v <= limit or (key == "Rating" and v == 0):
+            if key == "Rating":
+                raise ValueError("Rating 无效")
+            player[key] = None
+            continue
+        player[key] = v
+        weights += weight
         score += weight * max(0, min(1, (v - low) / (high - low)))
-    player["Power Score"] = round(score, 2)
+    player["Power Score"] = round(100 * score / weights, 2)
     return player
 
 
@@ -55,9 +90,6 @@ def detail(soup):
                 values = [x for x in parts if re.fullmatch(r"\d+(?:\.\d+)?%?", x)]
                 if len(values) == 1:
                     result[key] = values[0]
-    missing = set(RULES["cs2"]) - {"Rating"} - result.keys()
-    if missing:
-        raise ValueError(f"HLTV 详情缺少 {sorted(missing)}，请检查统计版本或页面结构")
     return result
 
 
@@ -134,8 +166,9 @@ def vlr_page(soup):
         flag = link.select_one(".flag")
         code = next((c[4:] for c in flag["class"] if c.startswith("mod-")), "") if flag else ""
         team = link.select_one(".st-pl-country")
+        name = link.select_one(".st-pl-name")
         rows.append({"id": link["href"].split("/")[2], "Country": country(code),
-                     "Name": link.select_one(".st-pl-name").get_text(strip=True),
+                     "Name": name.get_text(strip=True) if name else "",
                      "Team": (team.get_text(strip=True) if team else "") or "未标注",
                      **{k: cells.get(col) for k, col in zip(RULES["valorant"],
                          ("rating", "acs", "kd", "kast", "adr", "hsp"))}})
@@ -165,65 +198,56 @@ def paginate(client, game, url):
     key = "page" if game == "valorant" else "offset"
     parser = vlr_page if game == "valorant" else hltv_page
     n = 1 if key == "page" else 0
-    seen, last, end = set(), float("inf"), n
-    for _ in range(150):
+    seen_pages, end = set(), n
+    for page_no in range(1, 151):
         soup = client.page(url + f"&{key}={n}")
         batch = parser(soup)
-        if not batch or not any(p["Country"] for p in batch):
-            raise ValueError(f"第 {n} 页缺少选手或旗帜")
-        if not {p["id"] for p in batch} - seen:
-            raise ValueError(f"分页重复 {n}")
-        if game == "valorant":
-            for p in batch:
-                rating = number(p["Rating"])
-                if not 0 < rating <= last:
-                    raise ValueError(f"第 {n} 页 Rating 排序异常")
-                last = rating
-        seen.update(p["id"] for p in batch)
+        if not batch:
+            raise ValueError(f"第 {page_no} 页缺少选手")
+        fingerprint = tuple(p["id"] for p in batch)
+        valid = [p for p in batch if valid_rating(p, page_no)]
+        if valid and fingerprint in seen_pages:
+            raise ValueError(f"分页重复 {page_no}")
+        if valid:
+            seen_pages.add(fingerprint)
         links = [parse_qs(urlsplit(a["href"]).query).get(key, [""])[0]
                  for a in soup.select(f'a[href*="{key}="]')]
-        end = max([end] + [int(x) for x in links if x.isdigit()])
+        end = max([end] + [safe_int(x, 0) for x in links])
         if key == "page" and n == 1 and len(batch) >= 100 and end == n:
             raise ValueError("未找到分页链接，不能确认榜单完整")
-        yield batch
+        yield valid
         if n >= end:
             return
         n += 1 if key == "page" else len(batch)
     raise ValueError("分页超过上限")
 
 
-def update(game, client, result):
+def collect(game, client, stage):
     end = datetime.now(timezone.utc).date()
     query = f"?startDate={end - timedelta(days=89)}&endDate={end}&minMapCount=10"
     url = VLR if game == "valorant" else HLTV + query
     groups = {code: {} for code in LIMITS}
-    incomplete = None
+    complete = True
     try:
         for batch in paginate(client, game, url):
             for p in batch:
-                groups["GLOBAL"][p["id"]] = p
+                groups["GLOBAL"].setdefault(p["id"], p)
                 if p["Country"] in COUNTRIES:
-                    groups[p["Country"]][p["id"]] = p
-            if game == "valorant" and all(len(groups[c]) >= k for c, k in LIMITS.items()):
-                break
+                    groups[p["Country"]].setdefault(p["id"], p)
     except Exception as exc:
-        incomplete = str(exc)
-        print(f"[{game}] {incomplete}", file=sys.stderr)
+        logging.error("[%s] 分页失败，保留历史数据：%s", game, exc)
+        return False
+    if not groups["GLOBAL"] or not any(groups[c] for c in COUNTRIES):
+        logging.error("[%s] 无有效选手或无法识别国家，保留历史数据", game)
+        return False
+
     cache = {}
-    failed = incomplete is not None
     for code, limit in LIMITS.items():
-        file = DATA / game / f"{code}.json"
+        if client.blocked:
+            return False
         try:
-            rows = list(groups[code].values())
-            if incomplete and (len(rows) < limit or game == "cs2"):
-                raise ValueError("分页未完成")
-            if not rows or (code == "GLOBAL" and len(rows) < limit):
-                raise ValueError("没有可用选手或全球榜不足 50 人")
-            ranked = sorted(rows, key=lambda p: (-number(p["Rating"]), p["id"]))[:limit]
-            if len(ranked) < limit and file.exists():
-                old = json.loads(file.read_text(encoding="utf8"))
-                if len(old["players"]) > len(ranked):
-                    raise ValueError("样本不足且少于旧榜，保留旧榜")
+            ranked = sorted(groups[code].values(),
+                            key=lambda p: (-p["Rating"], p["id"]))[:limit]
             players = []
             for row in ranked:
                 pid = row["id"]
@@ -236,49 +260,95 @@ def update(game, client, result):
             payload = {"game": game, "country": code, "last_updated": now(),
                        "source": url, "period_days": 90, "is_demo": False,
                        "limit": limit, "count": len(players), "players": players}
-            write_json(file, payload)
-            result[code] = "updated"
+            write_json(stage / game / f"{code}.json", payload)
             print(f"[{game}/{code}] {len(players)}/{limit}")
-            if code == "GLOBAL":
-                write_json(DATA / f"{game}_players.json", payload)
         except Exception as exc:
-            failed = True
-            result.setdefault(code, "stale" if file.exists() else "missing")
-            print(f"[{game}/{code}] {exc}，跳过未完成的写入", file=sys.stderr)
-    return failed
+            complete = False
+            logging.error("[%s/%s] 保留原榜单：%s", game, code, exc)
+    return complete
 
 
-def metadata(status):
-    meta = {"last_updated": now(), "countries": COUNTRIES, "games": {}}
-    for game in RULES:
-        items = meta["games"][game] = {}
+def search_index(game, shards):
+    """Only index players reachable via a published shard. Newest record wins."""
+    fields = ("id", "Name", "Team", "Country", "Power Score", "Rating")
+    unique = {}
+    for shard in sorted(shards, key=lambda s: s["last_updated"]):
+        for p in shard["players"]:
+            unique[str(p["id"])] = {key: p.get(key) for key in fields}
+    players = sorted(unique.values(), key=lambda p: (-p["Power Score"], str(p["id"])))
+    return {"game": game, "count": len(players), "players": players}
+
+
+def publish(stage, games):
+    meta_path = DATA / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf8")) if meta_path.exists() else {"games": {}}
+    meta.update(last_updated=now(), countries=COUNTRIES)
+    changed = 0
+    for game in games:
+        shards = []
+        entries = meta["games"][game] = {}
         for code in LIMITS:
             path = f"{game}/{code}.json"
-            entry = items[code] = {"status": "missing", "last_updated": None, "count": 0}
+            fresh = (stage / path).is_file()
+            entry = entries[code] = {"status": "missing", "last_updated": None, "count": 0}
+            source = (stage if fresh else DATA) / path
+            if not source.is_file():
+                continue
             try:
-                old = json.loads((DATA / path).read_text(encoding="utf8"))
-                entry.update(status=status[game].get(code, "stale"), path=path,
-                             last_updated=old["last_updated"], count=len(old["players"]))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-    write_json(DATA / "meta.json", meta)
+                data = json.loads(source.read_text(encoding="utf8"))
+                if (data["game"] != game or data["country"] != code or data.get("is_demo")
+                        or not isinstance(data["players"], list) or not data["last_updated"]):
+                    raise ValueError("分片内容不符")
+                for p in data["players"]:
+                    if not p["id"] or safe_float(p.get("Power Score")) is None:
+                        raise ValueError("分片选手数据无效")
+            except (ValueError, KeyError, TypeError) as exc:
+                logging.warning("跳过异常分片 %s: %s", path, exc)
+                continue
+            if fresh:
+                write_json(DATA / path, data)
+                if code == "GLOBAL":
+                    write_json(DATA / f"{game}_players.json", data)
+                changed += 1
+            shards.append(data)
+            entry.update(status="updated" if fresh else "stale", path=path,
+                         last_updated=data["last_updated"], count=len(data["players"]))
+        index = DATA / game / "search_index.json"
+        if shards or not index.exists():
+            write_json(index, search_index(game, shards))
+    write_json(meta_path, meta)
+    return changed
+
+
+def run(game, stage):
+    from curl_cffi import requests
+    with requests.Session(impersonate="chrome") as session:
+        return collect(game, Client(session), stage)
 
 
 def main():
-    from curl_cffi import requests
-    status = {g: {} for g in RULES}
-    if not (DATA / "meta.json").exists():
-        metadata(status)
-    failed = False
-    for game in RULES:
-        try:
-            with requests.Session(impersonate="chrome") as session:
-                failed |= update(game, Client(session), status[game])
-        except Exception as exc:
-            failed = True
-            print(f"[{game}] {exc}", file=sys.stderr)
-    metadata(status)
-    return int(failed)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--game", choices=list(RULES))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage", type=Path, help="仅采集到本轮专用的空目录")
+    mode.add_argument("--publish", type=Path, help="合并本轮采集结果并生成索引")
+    args = parser.parse_args()
+    games = [args.game] if args.game else list(RULES)
+    if args.publish:
+        if not publish(args.publish, games):
+            print("::warning::本轮无新榜单，保留旧数据")
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = args.stage or Path(tmp)
+        failed = False
+        for game in games:
+            if (stage / game).exists():
+                parser.error(f"请使用空暂存目录：{stage / game}")
+            if not run(game, stage):
+                failed = True
+        if not args.stage:
+            publish(stage, games)
+        return 3 if failed else 0
 
 
 if __name__ == "__main__":
