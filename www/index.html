@@ -1,4 +1,69 @@
-
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101217">
+<title>战力榜 · 电竞雷达</title>
+<link rel="stylesheet" href="tailwind.css">
+<style>
+:root{color-scheme:dark;--c:#49f5df;--o:#ff994f;--mut:#a1abb8;--line:#30363f;background:#101217;color:#f6f8ff;font:16px Arial,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+body{margin:auto;max-width:640px;padding:env(safe-area-inset-top) 16px calc(98px + env(safe-area-inset-bottom))}
+button,select,summary{cursor:pointer;-webkit-tap-highlight-color:transparent}
+svg[viewBox]{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;flex:none}
+#status.orange{color:var(--o)}
+header{padding:14px 0;position:sticky;top:env(safe-area-inset-top);z-index:3;background:#101217fa}
+.switch{background:#23272e;border-radius:10px;padding:3px}
+.switch button{font:bold 14px Arial;padding:0 13px;height:38px;border-radius:8px;color:#adb6c3}
+.switch [aria-pressed=true]{background:var(--c);color:#092521}
+#time{font-size:11px;color:var(--mut);text-align:right;line-height:1.5}
+#reload{width:42px;height:44px;color:var(--c)}
+#reload:disabled svg{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.hero{position:relative;isolation:isolate;padding:13px 0 18px;overflow:hidden}
+.hero:before{content:"";position:absolute;inset:0;z-index:-2;background:linear-gradient(115deg,transparent 48%,#39eadb15 80%,transparent)}
+.hero svg{position:absolute;right:0;top:0;width:42%;height:100%;z-index:-1;color:var(--c)}
+h1{font-size:29px;font-weight:900;letter-spacing:1px;line-height:1.3}
+small,#status{color:var(--mut);font-size:12px}
+#status{margin-top:6px;max-width:77%}
+.orange{color:var(--o)}.cyan{color:var(--c)}
+label,select{background:#1b1e25;border:1px solid var(--line);border-radius:12px;padding:0 13px;height:46px;color:var(--mut)}
+input{width:100%;min-width:0;color:white;outline:none;font-size:15px}
+label:focus-within{border-color:var(--c)}
+details,.panel{background:#1b1f26;border:1px solid #2b313b;border-radius:15px;margin-top:12px}
+details:first-child{background:linear-gradient(110deg,#15302f,#1b2027 75%);border-color:#31645f}
+summary{list-style:none;padding:15px 14px 12px}
+summary::-webkit-details-marker{display:none}
+.rank{font:bold italic 19px Arial;color:#85919f;min-width:30px}
+details:nth-child(-n+3) .rank{color:var(--o)}
+.name{font-size:19px;font-weight:800}
+.score{font:bold italic 25px Arial;color:var(--c)}
+.track{height:5px;background:#333b46;border-radius:5px;overflow:hidden;margin:12px 0}
+.track i,.bar i{display:block;height:100%;background:var(--c);border-radius:inherit}
+.track i{background:linear-gradient(90deg,#149e9b,var(--c))}
+.stats{display:grid;grid-template-columns:repeat(3,1fr) 16px;align-items:center;font-size:13px}
+.stats small{margin-right:5px}
+.stats svg{width:16px;color:#aebac8}
+details[open] .stats svg{transform:rotate(180deg)}
+.extra{padding:12px;border-top:1px solid var(--line);line-height:1.65}
+nav{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,640px);background:#181c23fa;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}
+nav button{height:68px;color:var(--mut);font-size:13px;position:relative}
+nav [aria-pressed=true]{color:var(--c);font-weight:bold}
+nav [aria-pressed=true]:before{content:"";position:absolute;top:0;width:46px;height:3px;background:var(--c);box-shadow:0 0 14px var(--c)}
+select{min-width:0;width:100%;font-weight:bold;font-size:15px;padding:0 7px}
+#chart{height:clamp(245px,34vh,320px)}
+.panel{padding:12px}
+.row{display:grid;grid-template-columns:1fr 74px 1fr;align-items:center;font-size:14px;text-align:center;margin:16px 0}
+.bar{height:7px;background:#303742;border-radius:4px;margin-top:6px}
+.left{text-align:left}.right{text-align:right}
+.left i{margin-left:auto}.right i{background:var(--o)}
+@media(max-width:365px){body{padding-inline:10px}.switch button{padding:0 9px}.stats small{font-size:10px}.stats{font-size:12px}summary{padding:12px 9px}}
+#checkUpdate{display:block;color:var(--c);font-size:13px;padding:5px 0 5px 10px;margin-left:auto}
+#updater{margin:auto;width:min(90vw,380px);padding:22px;background:#191f27;color:#f6f8ff;border:1px solid #365855;border-radius:19px;box-shadow:0 15px 60px #0009}
+#updater::backdrop{background:#05070cce}
+#updater h2{font-size:21px;font-weight:bold;margin:8px 0}
+#notes{white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;color:#c0cad5;line-height:1.65;margin:14px 0}
+#updater button,#downloadUpdate{padding:12px;border-radius:10px;background:#303742}
+#downloadUpdate{background:var(--c);color:#092521;font-weight:bold;text-align:center;flex:1}
 #downloadUpdate[hidden]{display:none}
 #regions:not([hidden]){display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;padding:1px 0 7px;scroll-snap-type:x proximity}
 #regions::-webkit-scrollbar{display:none}
@@ -22,9 +87,15 @@ dialog h2{font-weight:bold;font-size:19px}
 #pkEmpty,#empty{padding:30px 4px;text-align:center;color:var(--mut);font-size:14px}
 #pkScope{display:block;margin-bottom:10px}
 </style>
+<script defer src="echarts.min.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<header class="flex items-center justify-between">
+<div class="switch flex"><button aria-pressed="true">CS2</button><button aria-pressed="false">Valorant</button></div>
+<div class="flex items-center"><span id="time"></span><button id="reload" aria-label="刷新数据" class="grid place-items-center"><svg viewBox="0 0 24 24"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7"/></svg></button></div>
 </header>
 <div id="regions" role="group" aria-label="国家和地区"></div>
-<div class="flex items-center justify-between"><small id="installed"></small><button id="checkUpdate">检查更新 ↓</button></div>
 <div class="flex items-center justify-between"><small id="installed"></small><button id="routes">数据线路</button><button id="checkUpdate" style="margin:0">检查更新 ↓</button></div>
 <dialog id="mirrors" aria-labelledby="mirrorTitle">
 <form id="mirrorForm">
@@ -32,3 +103,46 @@ dialog h2{font-weight:bold;font-size:19px}
 <p><small>填写你自己的 Cloudflare Pages 主页地址或以 /data/ 结尾的 HTTPS 数据目录。留空恢复默认线路。</small></p>
 <input type="url" id="mirror" placeholder="https://你的项目.pages.dev" aria-label="镜像地址" autocomplete="off">
 <p id="mirrorState" class="orange" role="status"></p>
+<div class="flex justify-between"><button type="button" id="cancelMirror">取消</button><button id="saveMirror">保存并刷新</button></div>
+</form></dialog>
+<dialog id="updater" aria-labelledby="updateTitle">
+<small class="cyan" id="updateVersion"></small>
+<h2 id="updateTitle"></h2>
+<p id="notes" role="status"></p>
+<div class="flex gap-2"><button id="closeUpdate">关闭</button>
+<a id="downloadUpdate" hidden rel="noopener noreferrer">立即下载更新</a></div>
+</dialog>
+<main>
+<div class="hero">
+<svg viewBox="0 0 160 90" aria-hidden="true">
+<path stroke="#314743" d="M0 72h160M30 54h130M45 36h115M70 18h90M46 90l45-90M78 90l45-90M110 90l45-90"/>
+<path fill="#49f5df18" stroke="none" d="M0 78l46-32 24 8 26-27 15 9 36-26v68Z"/>
+<path stroke-width="3" d="M0 78l46-32 24 8 26-27 15 9 36-26"/>
+<circle cx="147" cy="10" r="5" fill="#ff994f" stroke="#ff994f"/>
+</svg>
+<h1>战力榜</h1><p id="status" role="status"></p>
+</div>
+<p id="routeInfo" role="status"></p>
+<section id="board">
+<label class="flex items-center gap-3"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="search" type="search" placeholder="搜索选手或战队" aria-label="搜索选手或战队"></label>
+<div id="list"></div><p id="empty" hidden></p>
+</section>
+<section id="pk" hidden>
+<small id="pkScope"></small><p id="pkEmpty" hidden>请在战力榜加载至少两名同一游戏的选手。</p>
+<div id="duel">
+<div class="flex items-center gap-2"><button id="a" class="cyan" aria-haspopup="dialog"></button><b class="italic">VS</b><button id="b" class="orange" aria-haspopup="dialog"></button></div>
+<div class="panel"><div id="chart" role="img" aria-label="选手能力雷达图"></div><small id="hint"></small></div>
+<div class="panel" id="compare"></div>
+</div>
+</section>
+</main>
+<dialog id="picker" aria-labelledby="pickTitle">
+<div class="flex items-center justify-between"><h2 id="pickTitle">选择选手</h2><button id="closePicker">关闭</button></div>
+<input id="filter" type="search" placeholder="输入选手名或战队" aria-label="搜索已加载选手" autocomplete="off">
+<div id="results"></div>
+</dialog>
+<nav class="grid grid-cols-2">
+<button class="flex flex-col items-center justify-center gap-1" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M8 21V3h8v18M3 21V10h5m8 3h5v8H3"/></svg>战力榜</button>
+<button class="flex flex-col items-center justify-center gap-1" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3l4 1 12 12-3 3L4 7ZM14 19l5-5m-2 3 4 4M14 8l4-4 3-1-1 4-4 4M9 14l-6 7m2-7 5 5"/></svg>选手 PK</button>
+</nav>
+</body></html>
