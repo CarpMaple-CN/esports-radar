@@ -1,5 +1,5 @@
 {
-  "version": 1011,
-  "update_log": "Update update_data.yml",
-  "download_url": "https://github.com/CarpMaple-CN/esports-radar/releases/download/v1011/app-debug.apk"
+  "version": 1012,
+  "update_log": "Delete update_data.yml",
+  "download_url": "https://github.com/CarpMaple-CN/esports-radar/releases/download/v1012/app-debug.apk"
 }
