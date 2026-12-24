@@ -1,0 +1,7 @@
+/data/*
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=60, must-revalidate
+
+/version.json
+  Access-Control-Allow-Origin: *
+  Cache-Control: no-cache
