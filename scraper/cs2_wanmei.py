@@ -5,6 +5,7 @@ import re
 import logging
 import time
 import tempfile
+from collections import Counter
 from pathlib import Path
 from statistics import median
 from urllib.parse import urlsplit
@@ -121,6 +122,35 @@ def country(page,p,codes):
             page.go_back(wait_until="domcontentloaded",timeout=15000)
 
 
+def fill_liquipedia(players, cache, identities, counts):
+    import cs2_cito as lp
+    pending = [p for p in players if p["Country"] == "UNKNOWN"
+               and counts[p["Name"].casefold()] == 1
+               and not re.search(r"[|#<>\[\]{}:\r\n]", p["Name"])]
+    added = 0
+    for i in range(0, len(pending), lp.BATCH):
+        batch = pending[i:i+lp.BATCH]
+        time.sleep(lp.DELAY)  # Cito may have just called the same API.
+        try:
+            found = lp.lookup([p["Name"] for p in batch])
+        except Exception as exc:
+            logging.warning("[wanmei] Liquipedia batch %s: %s", i//lp.BATCH+1, exc)
+            if getattr(exc, "code", None) in (401, 403, 429):
+                break
+            continue
+        for p in batch:
+            name = p["Name"].casefold()
+            code = found.get(name)
+            if not code or not re.fullmatch("[A-Z]{2}", code):
+                continue
+            p["Country"] = cache[p["id"]] = code
+            cid = "cs2-player-player-" + p["id"].removeprefix("wanmei-")
+            if identities.get(cid, "").casefold() == name and cache.get(cid, "UNKNOWN") == "UNKNOWN":
+                cache[cid] = code
+            added += 1
+    print(f"[wanmei] Liquipedia candidates={len(pending)} added={added}")
+
+
 def collect(api,cache,identities,budget=1200):
     from playwright.sync_api import sync_playwright
     codes = {**EXTRA,**{v:k for k,v in api.COUNTRIES.items()}}
@@ -129,6 +159,8 @@ def collect(api,cache,identities,budget=1200):
         page = browser.new_page(locale="zh-CN")
         rows = overview(page)
         players = rank(rows,api)
+        counts = Counter(p["Name"].casefold() for p in players)
+        hits = details = 0
         flags = {"wanmei-"+str(r["playerId"]) for r in rows if r.get("countryLogo")}
         blocked = []
         def watch(r):
@@ -144,10 +176,15 @@ def collect(api,cache,identities,budget=1200):
             code = cache.get(pid,"UNKNOWN")
             if code=="UNKNOWN" and linked:
                 code = cache.get(cid,"UNKNOWN")
+            name = p["Name"].casefold()
+            if code=="UNKNOWN" and counts[name]==1:
+                code = cache.get(name,"UNKNOWN")
+            hits += code!="UNKNOWN"
             if code=="UNKNOWN" and not blocked and failures<3 and time.monotonic()<deadline:
                 time.sleep(1.6)
                 try:
                     code = country(page,p,codes)
+                    details += code!="UNKNOWN"
                     failures = 0
                 except Exception as exc:
                     logging.warning("%s %s",pid,str(exc).splitlines()[0])
@@ -161,6 +198,8 @@ def collect(api,cache,identities,budget=1200):
         if blocked:
             print("::warning::[wanmei] detail HTTP",blocked[0])
         browser.close()
+    print(f"[wanmei] cache={hits} detail={details}")
+    fill_liquipedia(players,cache,identities,counts)
     print("[wanmei] known",sum(p["Country"]!="UNKNOWN" for p in players),"/",len(players))
     return players
 
