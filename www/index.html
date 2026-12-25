@@ -100,6 +100,14 @@ dialog h2{font-weight:bold;font-size:19px}
 #csMode [aria-pressed=true]{background:#153b39;color:var(--c);font-weight:bold;box-shadow:inset 0 0 0 1px #317670}
 #csMode [data-mode=pro][aria-pressed=true]{color:var(--o);background:#392b23;box-shadow:inset 0 0 0 1px #704831}
 #toPro{display:block;min-height:44px;padding:8px 14px;margin:8px auto;border:1px solid #704831;color:var(--o);background:#392b23;border-radius:22px}
+.score{display:flex;align-items:center;justify-content:flex-end;gap:7px;white-space:nowrap}
+.powerTier{display:inline-grid;place-items:center;min-width:26px;height:22px;padding:0 4px;font:italic 900 14px/1 Arial,sans-serif;border:1px solid var(--edge);border-radius:6px;color:var(--ink);background:var(--fill)}
+.powerTier.gold{--ink:#ffe394;--fill:#402c0e;--edge:#d4a549;box-shadow:0 0 9px #ffbb3229}
+.powerTier.fire{--ink:#ff865d;--fill:#401d1a;--edge:#b94b32}
+.powerTier.aqua{--ink:#49f5df;--fill:#103432;--edge:#277c74}
+.powerTier.steel{--ink:#b1c8e1;--fill:#233042;--edge:#576f89}
+.powerTier.ash{--ink:#b9bdc4;--fill:#272a30;--edge:#494d56}
+@media(max-width:365px){.score{gap:4px;font-size:22px}.powerTier{font-size:12px;min-width:23px;height:20px}}
 </style>
 <script defer src="echarts.min.js"></script>
 <script defer src="app.js"></script>

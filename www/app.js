@@ -38,6 +38,12 @@ const esc = text => String(text??'--').replaceAll('&','&amp;').replaceAll('<','&
 const value = (p,k) => !Number.isFinite(p[k]) ? '--' : p[k].toFixed(['ACS','ADR','KAST','HS%'].includes(k)?1:2) +
   (['KAST','HS%'].includes(k)?'%':'');
 const pct = (v,min,max) => Math.min(100,Math.max(0,100*(v-min)/(max-min)));
+const tierStyles = new Map([['S+','gold'],['S','fire'],['A','aqua'],['B','steel'],['C','ash']]);
+function tierBadge(p){
+  const style=tierStyles.get(p.tier);
+  if(!style || !Number.isFinite(p[power]))return '';
+  return `<span class="powerTier ${style}" aria-label="战力等级 ${p.tier}">${p.tier}</span>`;
+}
 function rankList(){
   const q = search.value.trim().toLowerCase();
   const rows=q?roster().filter(p=>match(p,q)):players;
@@ -50,7 +56,7 @@ function rankList(){
       <div class="flex items-center gap-2">
         <span class="rank">${String(i+1).padStart(2,'0')}</span>
         <div class="flex-1 min-w-0"><div class="name truncate">${esc(p.Name)}</div><small class="block truncate">${esc(p.Team)} · ${esc(regionName(p))}</small></div>
-        <div class="text-right"><div class="score">${value(p,power)}</div><small>POWER</small></div>
+        <div class="text-right"><div class="score">${tierBadge(p)}${value(p,power)}</div><small>POWER</small></div>
       </div>
       <div class="track"><i style="width:${p[power]}%"></i></div>
       <div class="stats">${metrics.slice(0,3).map(([k])=>`<span><small>${k}</small>${value(p,k)}</span>`).join('')}
