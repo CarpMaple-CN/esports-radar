@@ -31,6 +31,8 @@ const axes = {
     ['K/D','击杀比',.5,1.9],['HS%','爆头率',5,50],['KAST','团队贡献',50,90]
   ]
 };
+axes.cs2_pro=axes.cs2;
+const isCS=g=>g==='cs2'||g==='cs2_pro';
 let game = 'cs2', players = [], chart, source = '';
 const esc = text => String(text??'--').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const value = (p,k) => !Number.isFinite(p[k]) ? '--' : p[k].toFixed(['ACS','ADR','KAST','HS%'].includes(k)?1:2) +
@@ -85,9 +87,9 @@ function draw(){
         <div class="bar"><i style="width:${comparable?100*v/(Math.max(x,y)||1):0}%"></i></div></div>`;
     };
     return `<div class="row">${side(0)}<small>${k===power?'战力值':k==='DPR'?'DPR ↓':k}</small>${side(1)}</div>`;
-  }).join('')+'<small>条长按同项较大值折算，彩色数字表示占优。'+(game==='cs2'?'DPR 越低越好。':'')+'</small>';
+  }).join('')+'<small>条长按同项较大值折算，彩色数字表示占优。'+(isCS(game)?'DPR 越低越好。':'')+'</small>';
   $('#hint').textContent = '各维度按评分区间折算，越靠外越强。团队贡献参考 KAST。'+
-    (game==='cs2'?'生存按 DPR 反向计算。':'');
+    (isCS(game)?'生存按 DPR 反向计算。':'');
   if(shared.length<dims.length)$('#hint').textContent='雷达图仅比较双方都有的指标，-- 表示缺失。';
   if(shared.length<3 || !window.echarts){
     chart?.dispose();chart=null;
@@ -110,7 +112,7 @@ function draw(){
 const memory = new Map();
 const prefix = 'radar:2:'+raw+':';
 const chosen = {cs2:'GLOBAL',valorant:'GLOBAL'};
-const selected = {cs2:[],valorant:[]};
+const selected = {cs2:[],cs2_pro:[],valorant:[]};
 let pool=[], side=0, request, current=null;
 const regionName = p => p.Country==='UNKNOWN'?'--':regions[p.Country] || p.Country || '--';
 const stamp = data => Date.parse(data.last_updated);
@@ -197,7 +199,7 @@ function showData(d,label){
   current=d;
   players=d?[...d.players].sort((x,y)=>y[power]-x[power]||y.Rating-x.Rating):[];
   source=(regions[chosen[game]]||fallback[chosen[game]]||chosen[game])+' · '+label+(d?' · '+players.length+' 人':'');
-  if($('#cs2Credit'))$('#cs2Credit').hidden=game!=='cs2'||!d?.last_match;
+  if($('#cs2Credit'))$('#cs2Credit').hidden=!isCS(game)||!d?.last_match;
   if($('#cs2Credit') && !$('#cs2Credit').hidden){
     $('#matchRange').textContent='比赛覆盖 '+String(d.first_match).slice(0,10)+' 至 '+String(d.last_match).slice(0,10)+' UTC';
   }
@@ -213,10 +215,25 @@ function showData(d,label){
 const hot=['GLOBAL','CN','KR','JP','US','BR','RU','FR'];
 const fallback={...regions};
 const codeOK=c=>/^(GLOBAL|[A-Z]{2})$/.test(c);
-game=stored('game')==='valorant'?'valorant':'cs2';
+let csBoard=stored('csMode')==='pro'?'cs2_pro':'cs2';
+game=stored('game')==='valorant'?'valorant':csBoard;
 for(const g of Object.keys(chosen)){
   const c=stored('country:'+g);
   if(c && codeOK(c))chosen[g]=c;
+}
+chosen.cs2_pro=chosen.cs2;
+function switchMode(next){
+  if(!isCS(game)||next===game)return;
+  chosen[next]=chosen[game];
+  game=csBoard=next;
+  persist('csMode',next==='cs2_pro'?'pro':'tier1');
+  search.value='';
+  window.scrollTo(0,0);
+  syncRegions();
+  load();
+}
+for(const btn of document.querySelectorAll('#csMode button')){
+  btn.onclick=()=>switchMode(btn.dataset.mode==='pro'?'cs2_pro':'cs2');
 }
 let meta, indexData, problems={}, cacheWarning='', loading=false;
 function report(key,msg){
@@ -337,6 +354,11 @@ async function refreshIndex(g,signal,manifest){
   if(manifest && indexData?.revision===rev)return;
   try{
     const result=await remote(key,signal,d=>{
+      if(g==='cs2_pro' && manifest){
+        const ref=manifest.games?.[g]?.GLOBAL;
+        if(ref && (!Number.isFinite(stamp(d)) || stamp(d)<Date.parse(ref.last_updated) ||
+            (ref.eligible_count!=null && d.count!==ref.eligible_count)))throw Error('职业榜索引版本不符');
+      }
       if(!d.count && Object.values(manifest?.games?.[g]||{}).some(e=>e.count>0))throw Error('索引为空');
     });
     if(signal.aborted)return;
@@ -351,12 +373,12 @@ async function shard(g,c,signal,manifest){
   const key=g+'/'+c, entry=manifest?.games?.[g]?.[c];
   const old=await local(key);
   if(signal.aborted)return;
-  if(g!=='cs2' && entry?.status==='missing')return {d:old,name:old?'暂无该地区数据，显示历史缓存':'暂无该地区数据'};
-  if(old && (g!=='cs2'||old.players.length>0) && stamp(old)>=Date.parse(entry?.last_updated))return {d:old,name:'本地缓存'};
+  if(!isCS(g) && entry?.status==='missing')return {d:old,name:old?'暂无该地区数据，显示历史缓存':'暂无该地区数据'};
+  if(old && (!isCS(g)||old.players.length>0) && stamp(old)>=Date.parse(entry?.last_updated))return {d:old,name:'本地缓存'};
   if(navigator.onLine===false)return {d:old,name:'离线'};
   if(!pending.has(key)){
     const job=remote(key,signal,d=>{
-      if(g==='cs2'&&!d.players.length&&(c==='GLOBAL'||entry?.count>0))throw Error('分片意外为空');
+      if(isCS(g)&&!d.players.length&&(c==='GLOBAL'||entry?.count>0))throw Error('分片意外为空');
       if(stamp(d)<Date.parse(entry?.last_updated)||old&&stamp(d)<stamp(old))throw Error('线路数据版本过旧');
     }).then(result=>{
       if(!signal.aborted)remember(key,result.d);
@@ -401,7 +423,7 @@ async function load(){
         const floor=Math.max(Date.parse(known?.last_updated)||0,current?stamp(current):0);
         if(!d.games?.[g] || (meta && stamp(d)<stamp(meta)) ||
            (Date.parse(entry?.last_updated)||0)<floor)throw Error('清单版本过旧');
-        if(g==='cs2' && (!entry || entry.status==='missing' ||
+        if(isCS(g) && (!entry || entry.status==='missing' ||
             !Number.isFinite(Date.parse(entry.last_updated)) || (c==='GLOBAL' && !entry.count)))
           throw Error('清单缺少 '+key);
       });
@@ -415,10 +437,10 @@ async function load(){
     }
     if(signal.aborted)return;
     localIndex.then(()=>{if(!signal.aborted)refreshIndex(g,signal,manifest)});
-    if(!manifest&&current&&g!=='cs2')return;
+    if(!manifest&&current&&!isCS(g))return;
     const result=await shard(g,c,signal,manifest);
     if(signal.aborted)return;
-    if(g==='cs2'){
+    if(isCS(g)){
       shardDiagnostics(result.errors);
       if(!manifest)report('meta','已直接读取分片，清单暂不可用');
     }
@@ -429,7 +451,7 @@ async function load(){
     if(!signal.aborted){
       loading=false;
       $('#reload').disabled=false;
-      if(!current)showData(null,g==='cs2'&&problems.shard?'分片获取失败':'暂无该地区数据');
+      if(!current)showData(null,isCS(g)&&problems.shard?'分片获取失败':'暂无该地区数据');
       else if(pk.hidden)emptyState();
     }
   }
@@ -437,11 +459,24 @@ async function load(){
 function emptyState(){
   const empty=$('#empty'), q=search.value.trim();
   empty.hidden=!!$('#list').childElementCount;
-  empty.textContent=q?'没有匹配的选手或战队':loading&&!current?'正在读取榜单…':game==='cs2'&&problems.shard?'分片获取失败，请查看上方地址及状态码':'暂无该地区数据';
+  if(!q && game==='cs2' && chosen.cs2!=='GLOBAL' && !players.length &&
+     (current?.count===0 || (!loading && meta?.games?.cs2?.[chosen.cs2]?.count===0 &&
+       meta.games.cs2[chosen.cs2].status!=='missing'))){
+    empty.textContent='当前顶级赛事暂无该地区选手，';
+    const btn=document.createElement('button');
+    btn.id='toPro';
+    btn.textContent='点此切换至全部职业榜查看';
+    btn.onclick=()=>switchMode('cs2_pro');
+    empty.append(btn);
+    return;
+  }
+  empty.textContent=q?'没有匹配的选手或战队':loading&&!current?'正在读取榜单…':isCS(game)&&problems.shard?'分片获取失败，请查看上方地址及状态码':'暂无该地区数据';
 }
 function roster(){
   const map=new Map();
   for(const p of indexData?.players||[])map.set(String(p.id),p);
+  if(game==='cs2_pro' && indexData?.count && (!current||stamp(indexData)>=stamp(current)))
+    return [...map.values()];
   const sets=[...memory.entries()].filter(([key])=>key.startsWith(game+'/')&&!key.endsWith('/search_index'))
     .map(([,d])=>d).sort((x,y)=>stamp(x)-stamp(y));
   for(const d of sets)for(const p of d.players){
@@ -538,7 +573,14 @@ $('#filter').oninput=matches;
 function render(){
   $('#board').hidden=!pk.hidden;
   $('#regions').hidden=!pk.hidden;
-  $('#status').textContent=source;
+  const capsule=$('#csMode');
+  if(capsule){
+    capsule.hidden=!pk.hidden||!isCS(game);
+    for(const btn of capsule.children)
+      btn.setAttribute('aria-pressed',String((btn.dataset.mode==='pro')===(game==='cs2_pro')));
+  }
+  const total=meta?.games?.[game]?.GLOBAL?.eligible_count;
+  $('#status').textContent=source+(isCS(game)&&total?' · 全库 '+total+' 人':'');
   if(pk.hidden)rankList();else updatePool();
 }
 function syncRegions(){
@@ -555,7 +597,8 @@ function syncRegions(){
       $('#regionDialog').close();
       if(chosen[game]===c)return;
       chosen[game]=c;
-      persist('country:'+game,c);
+      persist('country:'+(isCS(game)?'cs2':game),c);
+      if(isCS(game))chosen.cs2=chosen.cs2_pro=c;
       search.value='';
       syncRegions();
       window.scrollTo(0,0);
@@ -585,10 +628,10 @@ function press(group,index){
   window.scrollTo(0,0);
 }
 games.forEach((el,i)=>el.onclick=()=>{
-  const next=i?'valorant':'cs2';
+  const next=i?'valorant':csBoard;
   if(game===next)return;
   game=next;
-  persist('game',game);
+  persist('game',i?'valorant':'cs2');
   search.value='';
   press(games,i);
   syncRegions();

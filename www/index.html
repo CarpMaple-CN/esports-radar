@@ -95,6 +95,11 @@ dialog h2{font-weight:bold;font-size:19px}
 .join{grid-template-columns:1fr 1fr;padding:0 12px 12px;margin-top:0}
 .join button:last-child{background:#392b23;color:var(--o)}
 #scope:not(:empty){display:block;margin-top:12px;color:var(--c)}
+#csMode:not([hidden]){display:flex;align-items:center;gap:3px;background:#1c2129;padding:3px;border:1px solid #303942;border-radius:24px;width:max-content;margin:0 0 12px}
+#csMode button{padding:0 18px;height:38px;font-size:14px;color:var(--mut);border-radius:21px}
+#csMode [aria-pressed=true]{background:#153b39;color:var(--c);font-weight:bold;box-shadow:inset 0 0 0 1px #317670}
+#csMode [data-mode=pro][aria-pressed=true]{color:var(--o);background:#392b23;box-shadow:inset 0 0 0 1px #704831}
+#toPro{display:block;min-height:44px;padding:8px 14px;margin:8px auto;border:1px solid #704831;color:var(--o);background:#392b23;border-radius:22px}
 </style>
 <script defer src="echarts.min.js"></script>
 <script defer src="app.js"></script>
@@ -104,6 +109,10 @@ dialog h2{font-weight:bold;font-size:19px}
 <div class="switch flex"><button aria-pressed="true">CS2</button><button aria-pressed="false">Valorant</button></div>
 <div class="flex items-center"><span id="time"></span><button id="reload" aria-label="刷新数据" class="grid place-items-center"><svg viewBox="0 0 24 24"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7"/></svg></button></div>
 </header>
+<div id="csMode" hidden role="group" aria-label="CS2 榜单范围">
+<button data-mode="tier1" aria-pressed="true">精英榜</button>
+<button data-mode="pro" aria-pressed="false">全部职业榜</button>
+</div>
 <div id="regions" role="group" aria-label="国家和地区"></div>
 <div class="flex items-center justify-between"><small id="installed"></small><button id="routes">数据线路</button><button id="checkUpdate" style="margin:0">检查更新 ↓</button></div>
 <dialog id="regionDialog" aria-labelledby="regionTitle">
