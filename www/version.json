@@ -1,5 +1,5 @@
 {
-  "version": 1030,
-  "update_log": "V2.3 新增CS2精英榜与全部职业榜切换、独立离线缓存及空榜跳转",
-  "download_url": "https://github.com/CarpMaple-CN/esports-radar/releases/download/v1030/app-debug.apk"
+  "version": 1031,
+  "update_log": "V2.3 战力评分全面校准，新增S+、S、A、B、C彩色电竞等级徽章",
+  "download_url": "https://github.com/CarpMaple-CN/esports-radar/releases/download/v1031/app-debug.apk"
 }
