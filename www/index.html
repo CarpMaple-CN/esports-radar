@@ -86,6 +86,15 @@ dialog h2{font-weight:bold;font-size:19px}
 #a span,#b span,#a small,#b small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #pkEmpty,#empty{padding:30px 4px;text-align:center;color:var(--mut);font-size:14px}
 #pkScope{display:block;margin-bottom:10px}
+#regions .more{position:sticky;right:0;background:#202b32;color:var(--c);box-shadow:-8px 0 10px #101217}
+#regionDialog{margin:auto;width:min(92vw,410px);max-height:75vh;overflow:auto;padding:18px;background:#191f27;color:white;border:1px solid #365855;border-radius:18px}
+#regionOptions,.join{display:grid;gap:8px;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:14px}
+#regionOptions button,.join button,#closeRegions{min-height:42px;font-size:14px;border-radius:10px;background:#29313b}
+#closeRegions{padding:0 12px}
+#regionOptions [aria-pressed=true],.join button:first-child{background:#153633;color:var(--c)}
+.join{grid-template-columns:1fr 1fr;padding:0 12px 12px;margin-top:0}
+.join button:last-child{background:#392b23;color:var(--o)}
+#scope:not(:empty){display:block;margin-top:12px;color:var(--c)}
 </style>
 <script defer src="echarts.min.js"></script>
 <script defer src="app.js"></script>
@@ -97,7 +106,10 @@ dialog h2{font-weight:bold;font-size:19px}
 </header>
 <div id="regions" role="group" aria-label="国家和地区"></div>
 <div class="flex items-center justify-between"><small id="installed"></small><button id="routes">数据线路</button><button id="checkUpdate" style="margin:0">检查更新 ↓</button></div>
-<dialog id="mirrors" aria-labelledby="mirrorTitle">
+<dialog id="regionDialog" aria-labelledby="regionTitle">
+<div class="flex items-center justify-between"><h2 id="regionTitle">选择国家或地区</h2><button id="closeRegions">关闭</button></div>
+<div id="regionOptions"></div></dialog>
+<dialog id="mirrors"  aria-labelledby="mirrorTitle">
 <form id="mirrorForm">
 <h2 id="mirrorTitle">优先数据线路</h2>
 <p><small>填写你自己的 Cloudflare Pages 主页地址或以 /data/ 结尾的 HTTPS 数据目录。留空恢复默认线路。</small></p>
@@ -124,8 +136,8 @@ dialog h2{font-weight:bold;font-size:19px}
 </div>
 <p id="routeInfo" role="status"></p>
 <section id="board">
-<label class="flex items-center gap-3"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="search" type="search" placeholder="搜索选手或战队" aria-label="搜索选手或战队"></label>
-<div id="list"></div><p id="empty" hidden></p>
+<label class="flex items-center gap-3"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="search" type="search" placeholder="全局搜索选手或战队" aria-label="全局搜索选手或战队"></label>
+<small id="scope" role="status"></small><div id="list"></div><p id="empty" role="status" hidden></p>
 </section>
 <section id="pk" hidden>
 <small id="pkScope"></small><p id="pkEmpty" hidden>请在战力榜加载至少两名同一游戏的选手。</p>
@@ -138,7 +150,7 @@ dialog h2{font-weight:bold;font-size:19px}
 </main>
 <dialog id="picker" aria-labelledby="pickTitle">
 <div class="flex items-center justify-between"><h2 id="pickTitle">选择选手</h2><button id="closePicker">关闭</button></div>
-<input id="filter" type="search" placeholder="输入选手名或战队" aria-label="搜索已加载选手" autocomplete="off">
+<input id="filter" type="search" placeholder="输入选手名或战队" aria-label="全局搜索选手或战队" autocomplete="off">
 <div id="results"></div>
 </dialog>
 <nav class="grid grid-cols-2">
