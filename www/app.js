@@ -23,8 +23,8 @@ const a = $('#a'), b = $('#b'), search = $('#search'), pk = $('#pk');
 const power = 'Power Score';
 const axes = {
   cs2: [
-    ['Rating','综合',.6,1.55],['Impact','影响力',.5,1.8],['ADR','伤害',45,110],
-    ['KPR','火力',.35,1],['DPR','生存',.9,.4],['KAST','团队贡献',50,90]
+    ['Rating','综合',.8,1.3],['HS%','爆头率',25,80],['ADR','伤害',50,100],
+    ['KPR','火力',.4,.9],['DPR','生存',.82,.42],['KAST','团队贡献',58,84]
   ],
   valorant: [
     ['Rating','综合',.6,1.6],['ACS','火力',120,340],['ADR','伤害',80,220],
@@ -112,7 +112,7 @@ const prefix = 'radar:2:'+raw+':';
 const chosen = {cs2:'GLOBAL',valorant:'GLOBAL'};
 const selected = {cs2:[],valorant:[]};
 let pool=[], side=0, request, current=null;
-const regionName = p => regions[p.Country] || p.Country || '--';
+const regionName = p => p.Country==='UNKNOWN'?'--':regions[p.Country] || p.Country || '--';
 const stamp = data => Date.parse(data.last_updated);
 function stored(key){
   try{return localStorage.getItem(prefix+key)}catch{return null}
@@ -196,6 +196,10 @@ function showData(d,label){
   current=d;
   players=d?[...d.players].sort((x,y)=>y[power]-x[power]||y.Rating-x.Rating):[];
   source=(regions[chosen[game]]||fallback[chosen[game]]||chosen[game])+' · '+label+(d?' · '+players.length+' 人':'');
+  if($('#cs2Credit'))$('#cs2Credit').hidden=game!=='cs2'||!d?.last_match;
+  if($('#cs2Credit') && !$('#cs2Credit').hidden){
+    $('#matchRange').textContent='比赛覆盖 '+String(d.first_match).slice(0,10)+' 至 '+String(d.last_match).slice(0,10)+' UTC';
+  }
   $('#time').textContent='';
   if(d){
     $('#time').append('更新于',document.createElement('br'),
