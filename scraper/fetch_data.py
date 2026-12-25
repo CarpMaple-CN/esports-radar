@@ -568,6 +568,11 @@ def publish(stage, games):
         else:
             print("::warning::[cs2_pro] 缺少完整职业榜，保留历史数据")
     for game in publish_games:
+        if game == "cs2":
+            import cs2_wanmei
+            if not cs2_wanmei.valid(stage, sys.modules[__name__]):
+                print("::warning::[cs2] 完美电竞分片未通过校验，保留旧主榜和索引")
+                continue
         if game == "valorant" and not valid_vct_stage(stage):
             print("::warning::[publish/valorant] updated=0/24 保留历史数据")
             continue
@@ -604,14 +609,17 @@ def publish(stage, games):
                     entry[field] = data[field]
             if game in ("cs2", "cs2_pro") and code == "GLOBAL":
                 entry["eligible_count"] = data.get("eligible_count")
+                if game == "cs2":
+                    entry.update(source=data["source"],metric_basis=data["metric_basis"],
+                                 rating_type=data["rating_type"])
             if game == "valorant" and code == "GLOBAL":
                 entry.update(events=data["events"], as_of=data["as_of"])
         index = DATA / game / "search_index.json"
         updated = sum(e["status"] == "updated" for e in entries.values())
-        if game == "cs2_pro":
+        if game in ("cs2","cs2_pro"):
             full = json.loads((stage / game / "search_index.json").read_text(encoding="utf8"))
             write_json(index, full)
-            print(f"[cs2_pro/index] players={full['count']}")
+            print(f"[{game}/index] players={full['count']}")
         elif updated or not index.exists():
             payload = search_index(game, shards)
             write_json(index, payload)
@@ -626,10 +634,10 @@ def publish(stage, games):
 def run(game, stage):
     if game == "cs2":
         try:
-            import cs2_cito
-            return cs2_cito.run(stage, sys.modules[__name__])
+            import cs2_wanmei
+            return cs2_wanmei.run(stage, sys.modules[__name__])
         except Exception:
-            logging.exception("CS2 Cito 采集失败，保留旧数据")
+            logging.exception("CS2 采集失败，保留旧数据")
             return False
     from curl_cffi import requests
     with requests.Session(impersonate="chrome") as session:
