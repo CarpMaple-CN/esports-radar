@@ -87,8 +87,53 @@ def scored(game, player):
         player[key] = v
         weights += weight
         score += weight * max(0, min(1, (v - low) / (high - low)))
-    player["Power Score"] = round(100 * score / weights, 2)
+    player["raw_score"] = round(100 * score / weights, 2)
+    player["Power Score"] = player["raw_score"]
     return player
+
+
+def power_tier(score):
+    for minimum, label in ((92, "S+"), (85, "S"), (75, "A"), (65, "B")):
+        if score >= minimum:
+            return label
+    return "C"
+
+
+def percentile_score(x):
+    """Monotone curve through (0,55), (.5,75), (.9,88), (1,98)."""
+    if x <= .5:
+        return 55 + 40*x
+    if x <= .9:
+        t = (x - .5) / .4
+        return 75 + 16*t - 9*t*t + 6*t*t*t
+    t = (x - .9) / .1
+    return 88 + 4*t + 6*t*t
+
+
+def calibrate(players, mode):
+    """One independent pool before any GLOBAL or country cutoff."""
+    ordered = sorted(players, key=lambda p: p["raw_score"])
+    n = len(ordered)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and ordered[j]["raw_score"] == ordered[i]["raw_score"]:
+            j += 1
+        # Midrank for ties, all equal scores have no relative advantage.
+        x = .5 if j-i == n else (i+j-1) / (2*(n-1))
+        if j == n and i > 0:
+            x = 1.0
+        elif i == 0 and j < n:
+            x = 0.0
+        score = round(percentile_score(x), 2)
+        for p in ordered[i:j]:
+            p["Power Score"] = score
+            p["tier"] = power_tier(score)
+        i = j
+    if n:
+        print(f"[score/{mode}] n={n} min={ordered[0]['Power Score']} "
+              f"max={ordered[-1]['Power Score']}")
+    return players
 
 
 COUNTRIES = {
@@ -125,7 +170,7 @@ def save(game, rows, demo=False):
         raise ValueError("正式榜单请运行 main()")
     write_json(ROOT / "demo/data" / f"{game}_players.json", {
         "last_updated": now(), "is_demo": True, "source": "synthetic",
-        "period_days": 90, "players": [scored(game, p) for p in rows]})
+        "period_days": 90, "players": calibrate([scored(game, p) for p in rows], game)})
 
 
 class Client:
@@ -368,6 +413,7 @@ def aggregate_vct(included):
             if player[key] is not None:
                 player[key] = round(player[key], 4)
         ranked.append(player)
+    calibrate(ranked, "valorant")
     ranked.sort(key=lambda p: (-p["Power Score"], -p["Rating"], p["id"]))
     return ranked, groups
 
@@ -448,7 +494,7 @@ def collect(game, client, stage):
 
 def search_index(game, shards):
     """Only index players reachable via a published shard. Newest record wins."""
-    fields = ("id", "Name", "Team", "Country", "Power Score", "Rating")
+    fields = ("id", "Name", "Team", "Country", "Power Score", "Rating", "raw_score", "tier")
     unique = {}
     for shard in sorted(shards, key=lambda s: s["last_updated"]):
         for p in shard["players"]:

@@ -192,6 +192,7 @@ def summarize(mode, grouped, api):
             q = quantiles(vals, n=100, method="inclusive")
             print(f"{field} n={len(vals)} P05/P50/P95:", *(round(q[i], 3) for i in (4,49,94)))
     print(f"[{mode}] eligible={len(players)} coverage UTC {min(times).isoformat()} .. {max(times).isoformat()}")
+    api.calibrate(players, mode)
     return sorted(players, key=lambda p: (-p["Power Score"], -p["Rating"], p["id"])), min(times), max(times)
 
 # Common competitive regions and Liquipedia aliases. Only configured regions
@@ -380,7 +381,7 @@ def run(stage, api):
             api.write_json(stage / mode / f"{code}.json", payload)
         if mode == "cs2_pro":
             # Top 30 以外的选手没有对应卡片，索引随附六项指标供离线 PK。
-            fields = ("id", "Name", "Team", "Country", "Power Score", *api.RULES["cs2"])
+            fields = ("id", "Name", "Team", "Country", "Power Score", "raw_score", "tier", *api.RULES["cs2"])
             api.write_json(stage / mode / "search_index.json", {
                 "game": mode, "last_updated": timestamp, "count": len(ranked),
                 "players": [{k: p[k] for k in fields} for p in ranked]})
