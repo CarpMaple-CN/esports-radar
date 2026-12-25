@@ -14,6 +14,40 @@ BASE = "https://data.wanmei.com/csgo/players"
 SOURCE = "完美世界电竞 (Rating 3.0)"
 CACHE = "cs2_nationality_cache.json"
 MIN_POOL = 100
+TIER1_TEAMS = {
+    "Vitality", "Spirit", "NAVI", "Falcons", "G2", "MOUZ", "FaZe",
+    "Liquid", "Astralis", "The MongolZ", "Eternal Fire", "Virtus.pro",
+    "HEROIC", "FURIA", "TYLOO", "Lynn Vision", "Rare Atom",
+}
+TEAM_ALIASES = {
+    "natus vincere": "NAVI", "na'vi": "NAVI", "team vitality": "Vitality",
+    "team spirit": "Spirit", "team liquid": "Liquid", "team falcons": "Falcons",
+    "g2 esports": "G2", "faze clan": "FaZe", "virtus pro": "Virtus.pro",
+    "themongolz": "The MongolZ", "mongolz": "The MongolZ",
+    "lynn vision gaming": "Lynn Vision", "lvg": "Lynn Vision", "ra": "Rare Atom",
+}
+
+
+def tier_group(team):
+    key = " ".join((team or "").casefold().split())
+    canonical = TEAM_ALIASES.get(key, key).casefold()
+    return "T1" if canonical in {t.casefold() for t in TIER1_TEAMS} else "T2+"
+
+
+def split_boards(players):
+    pro = [dict(p, tier_group=tier_group(p["Team"])) for p in players]
+    elite = [p for p in pro if p["tier_group"] == "T1"]
+    if not elite or len(pro) < MIN_POOL:
+        raise ValueError("empty elite or incomplete Wanmei overview")
+    print(f"[wanmei] elite={len(elite)} pro={len(pro)}")
+    for region, limit in (("GLOBAL", 10), ("CN", 5)):
+        for label, pool in (("before", pro), ("after", elite)):
+            rows = [p for p in pool if region == "GLOBAL" or p["Country"] == region][:limit]
+            print(f"[{region}/{label}] " + " | ".join(
+                f"{i}. {p['Name']} ({p['Team']}) {p['Power Score']:.2f}"
+                for i, p in enumerate(rows, 1)))
+    return elite, pro
+
 EXTRA = dict(zip(
     "蒙古 美国 英格兰 苏格兰 波黑 波斯尼亚和黑塞哥维那 捷克 斯洛伐克 荷兰 比利时 葡萄牙 罗马尼亚 保加利亚 白俄罗斯 爱沙尼亚 拉脱维亚 立陶宛 以色列 塞尔维亚 黑山 北马其顿 科索沃 克罗地亚 匈牙利 奥地利 瑞士 挪威 冰岛 爱尔兰 意大利 希腊 斯洛文尼亚 阿尔巴尼亚 摩尔多瓦 格鲁吉亚 阿根廷 智利 秘鲁 乌兹别克斯坦 中国香港 中国台湾 新西兰 南非 马来西亚 新加坡 越南 印度 约旦".split(),
     "MN US GB GB BA BA CZ SK NL BE PT RO BG BY EE LV LT IL RS ME MK XK HR HU AT CH NO IS IE IT GR SI AL MD GE AR CL PE UZ HK TW NZ ZA MY SG VN IN JO".split(), strict=True))
@@ -208,24 +242,30 @@ def load(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def stage_board(stage,api,players):
-    stamp = api.now()
-    common = dict(game="cs2",last_updated=stamp,source=SOURCE,source_url=BASE,
+def stage_board(stage,api,players,game,stamp):
+    common = dict(game=game,last_updated=stamp,source=SOURCE,source_url=BASE,
+                  tier1_only=game=="cs2",tier_basis="club_whitelist",
                   metric_basis="overview_e",rating_type="3.0",eligible_count=len(players),
                   metric_fields={"KPR":"ekpr","ADR":"eadr","KAST":"ekast","Rating":"rating3"})
     for code,limit in api.LIMITS.items():
         rows = [p for p in players if code=="GLOBAL" or p["Country"]==code][:limit]
-        api.write_json(stage/"cs2"/f"{code}.json",dict(common,country=code,limit=limit,
+        api.write_json(stage/game/f"{code}.json",dict(common,country=code,limit=limit,
                        count=len(rows),players=rows,is_demo=False))
-    api.write_json(stage/"cs2/search_index.json",dict(common,count=len(players),players=players))
+    api.write_json(stage/game/"search_index.json",dict(common,count=len(players),players=players))
 
 
 def valid(stage,api):
     try:
         index = load(stage/"cs2/search_index.json")
         rows = index["players"]
-        if (index["game"]!="cs2" or index["source"]!=SOURCE or not index["last_updated"]
-                or index["count"]!=len(rows) or len(rows)<MIN_POOL
+        full = load(stage/"cs2_pro/search_index.json")
+        pool = full["players"]
+        if (not api.valid_pro_stage(stage) or len(pool)<MIN_POOL or full["source"]!=SOURCE
+                or full["last_updated"]!=index["last_updated"]
+                or any(p["source"]!="wanmei" or p["tier_group"]!=tier_group(p["Team"]) for p in pool)
+                or rows!=[p for p in pool if p["tier_group"]=="T1"]
+                or index["game"]!="cs2" or index["source"]!=SOURCE or not index["last_updated"]
+                or index["count"]!=len(rows) or not rows
                 or len({p["id"] for p in rows})!=len(rows)
                 or any(not p["id"] or p["source"]!="wanmei" or not p["Name"]
                        or not 0<=p["Power Score"]<=100 or not 0<p["Rating"]<=4
@@ -245,35 +285,42 @@ def valid(stage,api):
 
 def run(stage,api):
     import cs2_cito
-    # Cito's elite output stays in a disposable directory, even on Wanmei failure.
-    import shutil
     stage.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
         scratch = Path(tmp)
+        ids = {}
         try:
-            cs2_cito.run(scratch,api)
+            _, tables = cs2_cito.download()
+            tables = cs2_cito.archive(api.ROOT/"data"/cs2_cito.ARCHIVE, tables,
+                                      cs2_cito.datetime.now(cs2_cito.timezone.utc))
+            ids = {r["player_id"]:r["player_name"] for r in tables[2]}
         except Exception:
-            logging.exception("Cito unavailable; keep prior professional board")
-        pro = api.valid_pro_stage(scratch)
-        if pro:
-            shutil.copytree(scratch/"cs2_pro",stage/"cs2_pro")
-        cache_path = scratch/CACHE if (scratch/CACHE).is_file() else api.ROOT/"data"/CACHE
+            logging.exception("Cito archive unavailable; continuing Wanmei")
+        cache_path = api.ROOT/"data"/CACHE
         cache = load(cache_path) if cache_path.exists() else {}
         if not isinstance(cache,dict) or not all(isinstance(v,str) and
                 re.fullmatch(r"UNKNOWN|[A-Z]{2}",v) for v in cache.values()):
             raise ValueError("Invalid country cache")
-        index = (stage if pro else api.DATA)/"cs2_pro/search_index.json"
-        ids = {p["id"]:p["Name"] for p in load(index)["players"]} if index.exists() else {}
         try:
             players = collect(api,cache,ids)
             known = sum(p["Country"]!="UNKNOWN" for p in players)
-            previous = api.DATA/"cs2/search_index.json"
-            old = load(previous).get("players",[]) if previous.exists() else []
-            old_known = sum(p.get("source")=="wanmei" and p.get("Country")!="UNKNOWN" for p in old)
+            old_known = 0
+            for game in ("cs2_pro","cs2"):
+                previous = api.DATA/game/"search_index.json"
+                if previous.exists() and (old := load(previous)).get("source")==SOURCE:
+                    old_known = sum(p.get("Country")!="UNKNOWN" for p in old["players"])
+                    break
             if known < max(.4*len(players),.8*old_known):
                 raise ValueError(f"insufficient country coverage {known}/{len(players)}")
-            stage_board(stage,api,players)
-            return pro and valid(stage,api)
+            elite, pro = split_boards(players)
+            stamp = api.now()
+            stage_board(scratch,api,elite,"cs2",stamp)
+            stage_board(scratch,api,pro,"cs2_pro",stamp)
+            if not valid(scratch,api):
+                raise ValueError("invalid paired boards")
+            for game in ("cs2","cs2_pro"):
+                (scratch/game).rename(stage/game)
+            return True
         except Exception as exc:
             print(f"::warning::[wanmei] {str(exc).splitlines()[:1]} 保留旧主榜")
             return False
