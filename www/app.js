@@ -31,15 +31,18 @@ const axes = {
     ['K/D','击杀比',.5,1.9],['HS%','爆头率',5,50],['KAST','团队贡献',50,90]
   ]
 };
-let game = 'cs2', players = [], chart, serial = 0, source = '';
-const esc = text => String(text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+let game = 'cs2', players = [], chart, source = '';
+const esc = text => String(text??'--').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const value = (p,k) => !Number.isFinite(p[k]) ? '--' : p[k].toFixed(['ACS','ADR','KAST','HS%'].includes(k)?1:2) +
   (['KAST','HS%'].includes(k)?'%':'');
 const pct = (v,min,max) => Math.min(100,Math.max(0,100*(v-min)/(max-min)));
 function rankList(){
   const q = search.value.trim().toLowerCase();
-  $('#list').innerHTML = players.map((p,i)=>{
-    if(![p.Name,p.Team].some(x=>x.toLowerCase().includes(q))) return '';
+  const rows=q?roster().filter(p=>match(p,q)):players;
+  const list=$('#list');
+  const expanded=new Set([...list.querySelectorAll('details[open]')].map(el=>el.dataset.id));
+  $('#scope').textContent=q?scope()+' · 匹配 '+rows.length+' 人':'';
+  list.innerHTML = rows.map((p,i)=>{
     const metrics = axes[game];
     return `<details><summary>
       <div class="flex items-center gap-2">
@@ -52,8 +55,21 @@ function rankList(){
       <svg viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></svg></div>
     </summary><div class="extra grid grid-cols-3 gap-3 text-center">
       ${metrics.map(([k,title])=>`<div><small>${k} · ${title}</small><div>${value(p,k)}</div></div>`).join('')}
-    </div></details>`;
-  }).join('') || (players.length?'<p class="text-center py-8">没有匹配的选手或战队</p>':'');
+    </div><div class="join"><button>加入左侧 PK</button><button>加入右侧 PK</button></div></details>`;
+  }).join('');
+  [...list.children].forEach((el,i)=>{
+    const p=rows[i], id=String(p.id);
+    el.dataset.id=id;
+    el.open=expanded.has(id);
+    el.ontoggle=()=>{if(el.open&&el.isConnected)hydrate(p)};
+    el.querySelectorAll('button').forEach((button,j)=>button.onclick=()=>{
+      const ids=selected[game];
+      if(ids[1-j]===id)ids[1-j]=ids[j];
+      ids[j]=id;
+      tabs[1].click();
+    });
+  });
+  emptyState();
 }
 function draw(){
   if(pk.hidden || pool.length<2) return;
@@ -96,7 +112,7 @@ const prefix = 'radar:2:'+raw+':';
 const chosen = {cs2:'GLOBAL',valorant:'GLOBAL'};
 const selected = {cs2:[],valorant:[]};
 let pool=[], side=0, request, current=null;
-const regionName = p => regions[p.Country] || p.Country || '未标注';
+const regionName = p => regions[p.Country] || p.Country || '--';
 const stamp = data => Date.parse(data.last_updated);
 function stored(key){
   try{return localStorage.getItem(prefix+key)}catch{return null}
@@ -143,31 +159,20 @@ $('#mirrorForm').onsubmit=e=>{
   }catch(err){$('#mirrorState').textContent=err.message}
 };
 
-function validate(d,g,code,legacy=false,demo=false){
+function validate(d,g,code){
   const rows=d?.players;
-  if(!d || !Number.isFinite(stamp(d)) || !!d.is_demo!==demo ||
-    (!legacy && (d.game!==g || d.country!==code)) ||
-    !Array.isArray(rows) || (!rows.length && (code==='GLOBAL'||d.count!==0)) || rows.length>(code==='GLOBAL'?50:30) ||
+  if(!d || !Number.isFinite(stamp(d)) || d.is_demo ||
+    (d.game!==g || d.country!==code) ||
+    !Array.isArray(rows) || rows.length>(code==='GLOBAL'?50:30) ||
     (d.count!=null && d.count!==rows.length) ||
     !rows.every(p=>p && ['number','string'].includes(typeof p.id) && String(p.id).trim() &&
-      typeof p.Name==='string' && p.Name.trim() && typeof p.Team==='string' &&
+      typeof p.Name==='string' && p.Name.trim() && (p.Team==null||typeof p.Team==='string') &&
       (code==='GLOBAL'||p.Country===code) &&
       Number.isFinite(p[power]) && p[power]>=0 && p[power]<=100 &&
       Number.isFinite(p.Rating) && p.Rating>0 &&
-      axes[g].every(([k])=>p[k]===null || (Number.isFinite(p[k]) && p[k]>=0))) ||
+      axes[g].every(([k])=>p[k]==null || (Number.isFinite(p[k]) && p[k]>=0))) ||
     new Set(rows.map(p=>String(p.id))).size!==rows.length)throw Error('分片格式或地区不符');
   return d;
-}
-function cached(g,c){
-  const key=g+'/'+c;
-  if(memory.has(key))return memory.get(key);
-  const text=stored(key);
-  if(!text)return null;
-  try{
-    const d=validate(JSON.parse(text),g,c);
-    memory.set(key,d);
-    return d;
-  }catch{return null}
 }
 async function getJSON(url,signal){
   const ctrl=new AbortController(), cancel=()=>ctrl.abort();
@@ -189,94 +194,259 @@ async function getJSON(url,signal){
 }
 function showData(d,label){
   current=d;
-  $('#empty').hidden=!d || d.players.length>0;
-  if(!$('#empty').hidden)$('#empty').textContent='本期没有符合条件的选手。';
   players=d?[...d.players].sort((x,y)=>y[power]-x[power]||y.Rating-x.Rating):[];
-  source=regions[chosen[game]]+' · '+label+(d?' · '+players.length+' 人':'');
+  source=(regions[chosen[game]]||fallback[chosen[game]]||chosen[game])+' · '+label+(d?' · '+players.length+' 人':'');
   $('#time').textContent='';
   if(d){
-    $('#time').append(d.is_demo?'样本生成':'更新于',document.createElement('br'),
+    $('#time').append('更新于',document.createElement('br'),
       new Date(d.last_updated).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}));
   }
-  $('#status').classList.toggle('orange',!!d?.is_demo);
+
   render();
+}
+// IndexedDB 保存完整快照，内存仅保留本次访问过的数据。
+const hot=['GLOBAL','CN','KR','JP','US','BR','RU','FR'];
+const fallback={...regions};
+const codeOK=c=>/^(GLOBAL|[A-Z]{2})$/.test(c);
+game=stored('game')==='valorant'?'valorant':'cs2';
+for(const g of Object.keys(chosen)){
+  const c=stored('country:'+g);
+  if(c && codeOK(c))chosen[g]=c;
+}
+let meta, indexData, problems={}, cacheWarning='', loading=false;
+function report(key,msg){
+  problems[key]=msg;
+  $('#routeInfo').textContent=[cacheWarning,...Object.values(problems)].filter(Boolean).join(' · ');
+}
+function unavailable(){
+  cacheWarning='本机缓存不可写，重启后可能需要重新联网';
+  report('storage','');
+}
+const database=new Promise(resolve=>{
+  try{
+    const req=indexedDB.open('esports-radar',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('snapshots');
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=req.onblocked=()=>resolve(null);
+  }catch{resolve(null)}
+});
+async function disk(key,data){
+  const db=await database;
+  if(!db){unavailable();return}
+  return new Promise(resolve=>{
+    try{
+      const tx=db.transaction('snapshots',data?'readwrite':'readonly');
+      const store=tx.objectStore('snapshots');
+      const req=data?store.put(data,prefix+key):store.get(prefix+key);
+      tx.oncomplete=()=>resolve(req.result);
+      tx.onabort=()=>{unavailable();resolve()};
+    }catch{unavailable();resolve()}
+  });
+}
+function check(key,d){
+  if(key==='meta'){
+    if(!d?.countries || !d.games || !Number.isFinite(stamp(d)))throw Error('地区清单无效');
+    return d;
+  }
+  const [g,c]=key.split('/');
+  if(c!=='search_index')return validate(d,g,c);
+  if(d?.game!==g || !Array.isArray(d.players) || d.count!==d.players.length ||
+     !d.players.every(p=>p && ['string','number'].includes(typeof p.id) && typeof p.Name==='string' &&
+       (p.Team==null||typeof p.Team==='string') && Number.isFinite(p[power])))throw Error('索引格式错误');
+  return d;
+}
+function remember(key,d){
+  memory.set(key,d);
+  disk(key,d);
+  return d;
+}
+async function local(key){
+  if(memory.has(key))return memory.get(key);
+  let d=await disk(key);
+  try{
+    d=check(key,d||JSON.parse(stored(key)));
+    if(!memory.has(key))memory.set(key,d);
+    return memory.get(key);
+  }catch{}
+  try{
+    d=check(key,await getJSON('data/'+key+'.json'));
+    if(!memory.has(key))memory.set(key,d);
+    return memory.get(key);
+  }catch{return memory.get(key)}
+}
+function useMeta(d){
+  if(!d)return;
+  meta=d;
+  for(const c of Object.keys(regions))delete regions[c];
+  regions.GLOBAL='全球';
+  for(const [c,name] of Object.entries(d.countries)){
+    if(codeOK(c)&&typeof name==='string'&&name)regions[c]=name;
+  }
+  syncRegions();
+}
+async function remote(key,signal,verify){
+  const errors=[];
+  for(const [name,base] of sources()){
+    if(signal.aborted)return;
+    try{
+      const d=check(key,await getJSON(base+'/'+key+'.json?t='+Date.now(),signal));
+      if(signal.aborted)return;
+      verify(d);
+      return {d,name,errors};
+    }catch(e){errors.push(name+' '+e.message)}
+  }
+  if(!signal.aborted)throw Error(errors.join(' · '));
+}
+// 索引本身没有时间戳，用本游戏的所有分片版本标记索引。
+function revision(g,m){
+  return JSON.stringify(Object.entries(m?.games?.[g]||{}).sort(([a],[b])=>a.localeCompare(b))
+    .map(([c,e])=>[c,e.last_updated,e.count]));
+}
+async function refreshIndex(g,signal,manifest){
+  const key=g+'/search_index', rev=revision(g,manifest);
+  if(manifest && indexData?.revision===rev)return;
+  try{
+    const result=await remote(key,signal,d=>{
+      if(!d.count && Object.values(manifest?.games?.[g]||{}).some(e=>e.count>0))throw Error('索引为空');
+    });
+    if(signal.aborted)return;
+    indexData=remember(key,{...result.d,revision:manifest?rev:null});
+    if(search.value.trim()||!pk.hidden)render();
+  }catch(e){
+    if(!signal.aborted)report('index','搜索索引 · '+e.message+(indexData?' · 使用缓存':' · 仅搜已加载选手'));
+  }
+}
+const pending=new Map();
+async function shard(g,c,signal,manifest){
+  const key=g+'/'+c, entry=manifest?.games?.[g]?.[c];
+  const old=await local(key);
+  if(signal.aborted)return;
+  if(entry?.status==='missing')return {d:old,name:old?'暂无该地区数据，显示历史缓存':'暂无该地区数据'};
+  if(old && stamp(old)>=Date.parse(entry?.last_updated))return {d:old,name:'本地缓存'};
+  if(navigator.onLine===false)return {d:old,name:'离线'};
+  if(!pending.has(key)){
+    const job=remote(key,signal,d=>{
+      if(stamp(d)<Date.parse(entry?.last_updated)||old&&stamp(d)<stamp(old))throw Error('线路数据版本过旧');
+    }).then(result=>{
+      if(!signal.aborted)remember(key,result.d);
+      return result;
+    }).finally(()=>{if(pending.get(key)===job)pending.delete(key)});
+    pending.set(key,job);
+  }
+  return pending.get(key);
 }
 async function load(){
   request?.abort();
   request=new AbortController();
-  const signal=request.signal, id=++serial, g=game, code=chosen[g];
-  const key=g+'/'+code, previous=cached(g,code), errors=[];
-  const note=msg=>$('#routeInfo').textContent=[...errors,msg].filter(Boolean).join(' · ');
+  pending.clear();
+  attempted.clear();
+  const signal=request.signal, g=game, c=chosen[g], key=g+'/'+c;
+  problems={};
+  report('reset','');
+  loading=true;
   $('#reload').disabled=true;
-  $('#empty').hidden=true;
-  note('');
-  showData(previous,previous?'缓存 · 正在刷新':'正在加载');
+  indexData=memory.get(g+'/search_index');
+  const first=memory.get(key);
+  showData(first,first?'本地缓存':'读取中');
+  const localMeta=local('meta').then(d=>{if(!signal.aborted)useMeta(d)});
+  const localIndex=local(g+'/search_index').then(d=>{
+    if(signal.aborted)return;
+    indexData=d;
+    if(search.value.trim()||!pk.hidden)render();
+  });
+  const initial=local(key).then(d=>{
+    if(!signal.aborted&&d&&d!==first)showData(d,'本地数据');
+  });
   try{
-    if(navigator.onLine!==false){
-      for(const [name,base] of sources()){
-        note('正在连接 '+name);
-        let d;
-        try{
-          const data=await getJSON(base+'/'+key+'.json?t='+Date.now(),signal);
-          if(id!==serial)return;
-          d=validate(data,g,code);
-          if(previous && stamp(d)<stamp(previous))throw Error('版本早于缓存');
-        }catch(e){
-          if(id!==serial)return;
-          errors.push(name+' '+e.message);
-          continue;
-        }
-        memory.set(key,d);
-        if(!persist(key,JSON.stringify(d)))errors.push('存储空间不足，仅本次可用');
-        showData(d,name);
-        note('');
-        return;
-      }
-    }else errors.push('网络离线');
-    if(previous){
-      showData(previous,'本地缓存');
-      note('保留上次成功数据');
-      return;
-    }
-    const local=[['data/'+key+'.json',false,false]];
-    if(code==='GLOBAL'){
-      local.push(['data/'+g+'_players.json',true,false]);
-      if(g==='cs2')local.push(['data/cs2_demo.json',true,true]);
-    }
-    for(const [path,legacy,demo] of local){
-      let d;
-      try{
-        d=validate(await getJSON(path,signal),g,code,legacy,demo);
-      }catch(e){
-        if(id!==serial)return;
-        if(!e.message.includes('404'))errors.push('内置 '+e.message);
-        continue;
-      }
-      if(id!==serial)return;
-      if(!legacy)memory.set(key,d);
-      showData(d,demo?'模拟数据':'内置数据');
-      note('');
-      return;
-    }
-    showData(null,'暂无数据');
-    $('#empty').textContent='当前榜单暂不可用，请切换地区或稍后刷新。';
-    $('#empty').hidden=false;
-    note('');
+    await Promise.all([localMeta,initial]);
+    if(signal.aborted)return;
+    if(navigator.onLine===false){report('network','当前离线，仅显示本机数据');return}
+    let manifest,route='';
+    try{
+      const result=await remote('meta',signal,d=>{
+        if(meta&&stamp(d)<stamp(meta))throw Error('清单版本过旧');
+      });
+      if(signal.aborted)return;
+      manifest=remember('meta',result.d);
+      route=result.name;
+      useMeta(manifest);
+      report('meta',result.errors.join(' · '));
+    }catch(e){report('meta','地区清单 · '+e.message)}
+    if(signal.aborted)return;
+    localIndex.then(()=>{if(!signal.aborted)refreshIndex(g,signal,manifest)});
+    if(!manifest&&current)return;
+    const result=await shard(g,c,signal,manifest);
+    if(signal.aborted)return;
+    report('shard',result.errors?.join(' · '));
+    showData(result.d,result.name==='本地缓存'?route+' · 缓存已同步':result.name);
+  }catch(e){
+    if(!signal.aborted)report('shard',e.message+(current?' · 保留上次数据':''));
   }finally{
-    if(id===serial)$('#reload').disabled=false;
+    if(!signal.aborted){
+      loading=false;
+      $('#reload').disabled=false;
+      if(!current)showData(null,'暂无该地区数据');
+      else if(pk.hidden)emptyState();
+    }
   }
 }
-function updatePool(){
-  const unique=new Map();
-  const sets=Object.keys(regions).map(c=>cached(game,c)).filter(Boolean);
-  if(current && !current.is_demo)sets.push(current);
-  for(const d of sets.sort((x,y)=>stamp(x)-stamp(y))){
-    for(const p of d.players)unique.set(String(p.id),p);
+function emptyState(){
+  const empty=$('#empty'), q=search.value.trim();
+  empty.hidden=!!$('#list').childElementCount;
+  empty.textContent=q?'没有匹配的选手或战队':loading&&!current?'正在读取榜单…':'暂无该地区数据';
+}
+function roster(){
+  const map=new Map();
+  for(const p of indexData?.players||[])map.set(String(p.id),p);
+  const sets=[...memory.entries()].filter(([key])=>key.startsWith(game+'/')&&!key.endsWith('/search_index'))
+    .map(([,d])=>d).sort((x,y)=>stamp(x)-stamp(y));
+  for(const d of sets)for(const p of d.players){
+    const id=String(p.id);
+    const cachedVersion=Date.parse(meta?.games?.[game]?.[d.country]?.last_updated);
+    if(indexData?.count && map.has(id) && stamp(d)<cachedVersion && navigator.onLine!==false){
+      // 有旧详情时仍可离线对比，同时用索引里的最新核心字段。
+      map.set(id,{...p,...map.get(id),needsRefresh:true});
+      continue;
+    }
+    if(!indexData?.count || map.has(id)||d===current)map.set(id,p);
   }
-  pool=[...unique.values()].sort((x,y)=>y[power]-x[power]);
-  const demo=!pool.length && current?.is_demo;
-  if(demo)pool=players;
-  $('#pkScope').textContent=(demo?'模拟选手':'已加载 '+pool.length+' 名选手')+' · 点击任意一侧搜索选手或战队';
+  return [...map.values()].sort((x,y)=>y[power]-x[power]);
+}
+function match(p,q){
+  return [p.Name,p.Team].some(x=>String(x??'').toLowerCase().includes(q));
+}
+function scope(){
+  return indexData?.count?'全局索引 · '+indexData.count+' 人':'仅已加载选手';
+}
+// 轻量索引不含全部指标。只在展开详情或进入 PK 时补齐，全球榜独有选手也能找到。
+const attempted=new Set();
+async function hydrate(p){
+  const g=game,signal=request.signal, id=String(p.id);
+  if(attempted.has(id)||!p.needsRefresh&&axes[g].every(([k])=>Object.hasOwn(p,k)))return;
+  attempted.add(id);
+  const errors=[];
+  for(const c of new Set([p.Country,'GLOBAL'])){
+    if(!c||!codeOK(c))continue;
+    const key=g+'/'+c;
+    let d=await local(key);
+    if(signal.aborted)return;
+    const has=()=>d?.players.some(row=>String(row.id)===id);
+    if(!has() || stamp(d)<Date.parse(meta?.games?.[g]?.[c]?.last_updated)){
+      try{d=(await shard(g,c,signal,meta))?.d||d}catch(e){errors.push(e.message)}
+    }
+    if(signal.aborted)return;
+    if(has()){
+      if(stamp(d)<Date.parse(meta?.games?.[g]?.[c]?.last_updated))
+        report('detail','详情更新失败，部分指标暂缺');
+      render();return;
+    }
+  }
+  report('detail','部分详情暂不可用 · '+(errors[0]||'未找到对应分片'));
+}
+
+function updatePool(){
+  pool=roster();
+  $('#pkScope').textContent=scope()+' · 点击左右两侧更换选手';
   $('#pkEmpty').hidden=pool.length>=2;
   $('#duel').hidden=pool.length<2;
   if(pool.length<2){$('#picker').close();return}
@@ -290,12 +460,13 @@ function updatePool(){
   }
   if($('#picker').open)matches();
   draw();
+  for(const id of ids)hydrate(pool.find(p=>String(p.id)===id));
 }
 function matches(){
   const q=$('#filter').value.trim().toLowerCase(), out=$('#results');
   out.replaceChildren();
   for(const p of pool){
-    if(![p.Name,p.Team].some(v=>v.toLowerCase().includes(q)))continue;
+    if(!match(p,q))continue;
     const btn=document.createElement('button'), id=String(p.id);
     btn.disabled=id===selected[game][1-side];
     btn.innerHTML='<span>'+esc(p.Name)+'<br><small>'+esc(p.Team)+' · '+esc(regionName(p))+'</small></span><b>'+
@@ -307,7 +478,7 @@ function matches(){
     };
     out.append(btn);
   }
-  if(!out.childElementCount)out.textContent='未找到匹配选手，可先去战力榜加载其他地区。';
+  if(!out.childElementCount)out.textContent='未找到匹配选手 · '+scope();
   out.scrollTop=0;
 }
 [a,b].forEach((el,i)=>el.onclick=()=>{
@@ -327,26 +498,44 @@ function render(){
   if(pk.hidden)rankList();else updatePool();
 }
 function syncRegions(){
-  for(const button of $('#regions').children){
-    const active=button.dataset.code===chosen[game];
-    button.setAttribute('aria-pressed',String(active));
-    if(active && pk.hidden)button.scrollIntoView({block:'nearest',inline:'nearest'});
+  const bar=$('#regions'), more=$('#regionOptions'), active=chosen[game];
+  const pos=bar.scrollLeft;
+  bar.replaceChildren();
+  more.replaceChildren();
+  function add(parent,c){
+    const btn=document.createElement('button');
+    btn.textContent=regions[c]||fallback[c]||c;
+    btn.dataset.code=c;
+    btn.setAttribute('aria-pressed',String(c===active));
+    btn.onclick=()=>{
+      $('#regionDialog').close();
+      if(chosen[game]===c)return;
+      chosen[game]=c;
+      persist('country:'+game,c);
+      search.value='';
+      syncRegions();
+      window.scrollTo(0,0);
+      load();
+    };
+    parent.append(btn);
+  }
+  for(const c of hot)add(bar,c);
+  if(!hot.includes(active))add(bar,active);
+  for(const c of Object.keys(regions))add(more,c);
+  const btn=document.createElement('button');
+  btn.textContent='更多 ▼';
+  btn.className='more';
+  btn.onclick=()=>$('#regionDialog').showModal();
+  bar.append(btn);
+  bar.scrollLeft=pos;
+  const target=bar.querySelector('[aria-pressed=true]');
+  if(target && pk.hidden){
+    const rect=target.getBoundingClientRect(), box=bar.getBoundingClientRect();
+    if(rect.left<box.left||rect.right>box.right-btn.offsetWidth)bar.scrollLeft+=rect.left-box.left;
   }
 }
-for(const [code,name] of Object.entries(regions)){
-  const btn=document.createElement('button');
-  btn.textContent=name;
-  btn.dataset.code=code;
-  btn.onclick=()=>{
-    if(chosen[game]===code)return;
-    chosen[game]=code;
-    search.value='';
-    syncRegions();
-    window.scrollTo(0,0);
-    load();
-  };
-  $('#regions').append(btn);
-}
+$('#closeRegions').onclick=()=>$('#regionDialog').close();
+
 function press(group,index){
   group.forEach((el,i)=>el.setAttribute('aria-pressed',String(i===index)));
   window.scrollTo(0,0);
@@ -355,6 +544,7 @@ games.forEach((el,i)=>el.onclick=()=>{
   const next=i?'valorant':'cs2';
   if(game===next)return;
   game=next;
+  persist('game',game);
   search.value='';
   press(games,i);
   syncRegions();
@@ -370,8 +560,10 @@ tabs.forEach((el,i)=>el.onclick=()=>{
 search.oninput=rankList;
 $('#reload').onclick=load;
 window.addEventListener('resize',()=>{if(!pk.hidden)chart?.resize()});
+press(games,game==='valorant'?1:0);
 syncRegions();
 load();
+window.addEventListener('online',load);
 
 // APK 内的版本号在构建时写死。远端版本清单不能改变当前安装版本。
 const updateDialog = $('#updater');
