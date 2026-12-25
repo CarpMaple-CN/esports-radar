@@ -483,6 +483,30 @@ def valid_vct_stage(stage):
         return False
 
 
+def valid_pro_stage(stage):
+    root = stage / "cs2_pro"
+    try:
+        index = json.loads((root / "search_index.json").read_text(encoding="utf8"))
+        players = index["players"]
+        if (index["game"] != "cs2_pro" or not players or len(players) != index["count"]
+                or len({p["id"] for p in players}) != len(players)
+                or any(not p["id"] or not 0 <= p["Power Score"] <= 100 for p in players)):
+            return False
+        for code, limit in LIMITS.items():
+            d = json.loads((root / f"{code}.json").read_text(encoding="utf8"))
+            expected = [p for p in players if code == "GLOBAL" or p["Country"] == code][:limit]
+            if (d["game"] != "cs2_pro" or d["country"] != code or d.get("is_demo")
+                    or not d["last_updated"] or d["last_updated"] != index["last_updated"]
+                    or d["eligible_count"] != len(players) or d["count"] != len(expected)
+                    or len(d["players"]) != len(expected)
+                    or any(any(row.get(k) != v for k,v in entry.items())
+                           for row,entry in zip(d["players"],expected))):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def publish(stage, games):
     cache = stage / "cs2_nationality_cache.json"
     if "cs2" in games and cache.is_file():
@@ -491,7 +515,13 @@ def publish(stage, games):
     meta = json.loads(meta_path.read_text(encoding="utf8")) if meta_path.exists() else {"games": {}}
     meta.update(last_updated=now(), countries=COUNTRIES)
     changed = 0
-    for game in games:
+    publish_games = list(games)
+    if "cs2" in games:
+        if valid_pro_stage(stage):
+            publish_games.append("cs2_pro")
+        else:
+            print("::warning::[cs2_pro] 缺少完整职业榜，保留历史数据")
+    for game in publish_games:
         if game == "valorant" and not valid_vct_stage(stage):
             print("::warning::[publish/valorant] updated=0/24 保留历史数据")
             continue
@@ -517,7 +547,7 @@ def publish(stage, games):
                 continue
             if fresh:
                 write_json(DATA / path, data)
-                if code == "GLOBAL":
+                if code == "GLOBAL" and game != "cs2_pro":
                     write_json(DATA / f"{game}_players.json", data)
                 changed += 1
             shards.append(data)
@@ -526,11 +556,17 @@ def publish(stage, games):
             for field in ("first_match", "last_match", "period_days", "tier1_only", "vct_only"):
                 if field in data:
                     entry[field] = data[field]
+            if game in ("cs2", "cs2_pro") and code == "GLOBAL":
+                entry["eligible_count"] = data.get("eligible_count")
             if game == "valorant" and code == "GLOBAL":
                 entry.update(events=data["events"], as_of=data["as_of"])
         index = DATA / game / "search_index.json"
         updated = sum(e["status"] == "updated" for e in entries.values())
-        if updated or not index.exists():
+        if game == "cs2_pro":
+            full = json.loads((stage / game / "search_index.json").read_text(encoding="utf8"))
+            write_json(index, full)
+            print(f"[cs2_pro/index] players={full['count']}")
+        elif updated or not index.exists():
             payload = search_index(game, shards)
             write_json(index, payload)
             if game == "valorant":

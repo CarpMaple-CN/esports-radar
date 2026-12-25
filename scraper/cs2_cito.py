@@ -22,7 +22,7 @@ STALE_WARNING_DAYS = 7
 
 CACHE = "cs2_nationality_cache.json"
 REPO = "Cito-GG/cs2-dataset"
-UA = "EsportsRadar/2.2 (https://github.com/CarpMaple-CN/esports-radar)"
+UA = "EsportsRadar/2.3 (https://github.com/CarpMaple-CN/esports-radar)"
 BATCH = 20
 DELAY = 31
 UNKNOWN = "UNKNOWN"
@@ -55,12 +55,18 @@ def download():
 
 
 ACADEMY = re.compile(
-    r"\b(?:academy|juniors?|reload|youth|u[- ]?(?:18|19|20|21)|youngsters|young ninjas)\b", re.I)
+    r"\b(?:academy|juniors?|reload|youth|u[- ]?(?:18|19|20|21)|youngsters|young ninjas|mouz nxt|g2 ares)\b", re.I)
 EXCLUDED = re.compile(
     r"\b(?:qualifiers?|qualifying|academy|junior|youth|challenger league|contenders|development league)\b", re.I)
-PREMIER = re.compile(
-    r"\b(?:IEM|Intel Extreme Masters|BLAST (?:Rivals|Open|Bounty)|ESL Pro League|"
-    r"PGL (?:Major|Masters)|ESL One|Esports World Cup|CS2 Major)\b", re.I)
+TIER1_EVENT_PATTERNS = (
+    r"IEM|Intel Extreme Masters|ESL Pro League|ESL One|Esports World Cup",
+    r"BLAST (?:Rivals|Open|Bounty|Premier|Austin Major)",
+    r"PGL (?:Major|Masters|Cluj-Napoca|Astana|Bucharest|Belgrade)",
+    r"CS2 Major|StarLadder (?:Budapest Major|StarSeries)|Perfect World Shanghai Major",
+    r"FISSURE Playground|BetBoom Dacha|Thunderpick World Championship(?: \d{4})? Finals",
+    r"Elisa Masters Espoo|YaLLa Compass(?: \d{4})? Finals|CAC \d{4}|CS Asia Championships",
+)
+PREMIER = re.compile(r"\b(?:" + "|".join(TIER1_EVENT_PATTERNS) + r")\b", re.I)
 
 
 def is_academy_team(team_name):
@@ -94,26 +100,26 @@ def get_window(matches, now=None):
     return earliest, latest
 
 
-def aggregate(tables, cutoff, api):
+def aggregate_both(tables, cutoff, api):
     matches, maps, stats = tables
     earliest, latest_date = get_window(matches, cutoff)
     dates = {}
-    events = set()
+    elite_ids, events = set(), set()
     for row in matches:
         start = match_time(row)
         if not start or not earliest <= start <= latest_date:
             continue
         event = row.get("event_name")
-        if TIER1_ONLY and not is_tier1_event(event):
-            continue
-        if TIER1_ONLY and EXCLUDED.search(row.get("stage_name") or ""):
-            continue
-        dates[row["match_id"]] = start
-        events.add(event or "UNKNOWN")
-    print(f"[cs2] events={len(events)} matches={len(dates)}", sorted(events))
+        mid = row["match_id"]
+        dates[mid] = start
+        if not TIER1_ONLY or (is_tier1_event(event) and not EXCLUDED.search(row.get("stage_name") or "")):
+            elite_ids.add(mid)
+            events.add(event or "UNKNOWN")
+    print(f"[cs2] events={len(events)} matches={len(elite_ids)}", sorted(events))
+    print(f"[cs2_pro] matches={len(dates)}")
     rounds = {(m["match_id"], m["map_id"]): api.safe_int(m["duration_rounds"], 0)
               for m in maps if m["status"] == "completed" and m["match_id"] in dates}
-    grouped = defaultdict(dict)
+    groups = {mode: defaultdict(dict) for mode in ("cs2", "cs2_pro")}
     for r in stats:
         key = (r["match_id"], r["map_id"])
         n = rounds.get(key, 0)
@@ -130,7 +136,15 @@ def aggregate(tables, cutoff, api):
         adr = api.safe_float(r.get("adr"))
         if REQUIRE_ADR and (adr is None or not 0 < adr <= 1000):
             continue
-        grouped[pid].setdefault(key, (dates[key[0]], n, r))
+        item = (dates[key[0]], n, r)
+        groups["cs2_pro"][pid].setdefault(key, item)
+        if key[0] in elite_ids:
+            groups["cs2"][pid].setdefault(key, item)
+
+    return {mode: summarize(mode, group, api) for mode, group in groups.items() if group}
+
+
+def summarize(mode, grouped, api):
 
     players, times = [], []
     for pid, items in grouped.items():
@@ -171,13 +185,13 @@ def aggregate(tables, cutoff, api):
             p[field] = round(sums[field]/weights[field], 4) if weights[field] else None
         players.append(api.scored("cs2", p))
     if not players:
-        raise ValueError("CS2 窗口内无合格选手，保留旧榜")
+        return None
     for field in api.RULES["cs2"]:
         vals = [p[field] for p in players if p[field] is not None]
         if len(vals) >= 2:
             q = quantiles(vals, n=100, method="inclusive")
             print(f"{field} n={len(vals)} P05/P50/P95:", *(round(q[i], 3) for i in (4,49,94)))
-    print(f"[cs2] eligible={len(players)} coverage UTC {min(times).isoformat()} .. {max(times).isoformat()}")
+    print(f"[{mode}] eligible={len(players)} coverage UTC {min(times).isoformat()} .. {max(times).isoformat()}")
     return sorted(players, key=lambda p: (-p["Power Score"], -p["Rating"], p["id"])), min(times), max(times)
 
 # Common competitive regions and Liquipedia aliases. Only configured regions
@@ -280,7 +294,9 @@ def lookup(names):
         if not match:
             continue
         block = re.split(r"(?m)^\s*\}\}", source[match.end():], maxsplit=1)[0]
-        fields = dict(re.findall(r"(?im)^\|[ \t]*(id|country)[ \t]*=[ \t]*([^\r\n|]*)", block))
+        fields = dict(re.findall(r"(?im)^\|[ \t]*(id|country|status)[ \t]*=[ \t]*([^\r\n|]*)", block))
+        if fields.get("status", "").strip().casefold() in {"retired", "deceased"}:
+            continue
         nick = fields.get("id", "").strip().casefold()
         nation = fields.get("country", "").split("<!--")[0].strip().casefold()
         if nick and nation in CODES:
@@ -323,7 +339,16 @@ def enrich(players, cache):
 
 def run(stage, api):
     sha, tables = download()
-    players, first, last = aggregate(tables, datetime.now(timezone.utc), api)
+    results = aggregate_both(tables, datetime.now(timezone.utc), api)
+    results = {mode: result for mode, result in results.items() if result}
+    if not results:
+        raise ValueError("CS2 两种模式均无有效数据")
+    # 优先查精英榜，再查剩余职业选手。两榜只查询一次国籍。
+    unique = {}
+    for ranked, _, _ in results.values():
+        for p in ranked:
+            unique.setdefault(p["id"], p)
+    players = list(unique.values())
     path = api.ROOT / "data" / CACHE
     cache = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
     if not isinstance(cache, dict) or not all(isinstance(v, str) and re.fullmatch("UNKNOWN|[A-Z]{2}", v)
@@ -331,19 +356,32 @@ def run(stage, api):
         raise ValueError("国籍缓存格式无效")
     complete = enrich(players, cache)
     api.write_json(stage / CACHE, cache)
-    known = sum(p["Country"] != UNKNOWN for p in players)
-    print(f"国籍已匹配 {known}/{len(players)}")
     timestamp = api.now()
-    for code, limit in api.LIMITS.items():
-        rows = [p for p in players if code == "GLOBAL" or p["Country"] == code][:limit]
-        if code != "GLOBAL" and (not complete or not known):
-            continue  # 限流时只更新全球榜，避免清空国家旧榜。
-        payload = dict(game="cs2", country=code, count=len(rows), limit=limit, players=rows,
-                       period_days=WINDOW_DAYS, tier1_only=TIER1_ONLY, last_updated=timestamp, is_demo=False,
-                       source=f"https://github.com/{REPO}/tree/{sha}",
-                       credit="Cito API / cs2-api.org (CC BY 4.0), aggregated; Liquipedia contributors",
-                       first_match=first.isoformat(), last_match=last.isoformat())
-        print(f"[cs2/{code}] {len(rows)}/{limit}")
-        api.write_json(stage / "cs2" / f"{code}.json", payload)
-    return complete and bool(known)
-
+    for mode, (ranked, first, last) in results.items():
+        for p in ranked:
+            p["Country"] = unique[p["id"]]["Country"]
+        known = sum(p["Country"] != UNKNOWN for p in ranked)
+        print(f"[{mode}] 国籍已匹配 {known}/{len(ranked)}")
+        resolved = all(p["id"] in cache or p["Name"].casefold() in cache for p in ranked)
+        if mode == "cs2_pro" and (not resolved or not known):
+            print("::warning::职业榜国籍查询未完成，保留旧职业榜及本轮国籍缓存")
+            continue
+        for code, limit in api.LIMITS.items():
+            if code != "GLOBAL" and (not resolved or not known):
+                continue
+            rows = [p for p in ranked if code == "GLOBAL" or p["Country"] == code][:limit]
+            payload = dict(game=mode, country=code, count=len(rows), limit=limit, players=rows,
+                           period_days=WINDOW_DAYS, tier1_only=mode=="cs2" and TIER1_ONLY,
+                           eligible_count=len(ranked), last_updated=timestamp, is_demo=False,
+                           source=f"https://github.com/{REPO}/tree/{sha}",
+                           credit="Cito API / cs2-api.org (CC BY 4.0), aggregated; Liquipedia contributors",
+                           first_match=first.isoformat(), last_match=last.isoformat())
+            print(f"[{mode}/{code}] {len(rows)}/{limit}")
+            api.write_json(stage / mode / f"{code}.json", payload)
+        if mode == "cs2_pro":
+            # Top 30 以外的选手没有对应卡片，索引随附六项指标供离线 PK。
+            fields = ("id", "Name", "Team", "Country", "Power Score", *api.RULES["cs2"])
+            api.write_json(stage / mode / "search_index.json", {
+                "game": mode, "last_updated": timestamp, "count": len(ranked),
+                "players": [{k: p[k] for k in fields} for p in ranked]})
+    return complete and len(results) == 2 and any(p["Country"] != UNKNOWN for p in players)
