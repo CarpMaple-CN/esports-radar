@@ -69,6 +69,9 @@ jobs:
         run: |
           python3 scraper/fetch_data.py --publish out
           git add -- www/data/
+          if [ -f out/cs2_nationality_cache.json ]; then
+            git add -- data/cs2_nationality_cache.json
+          fi
       - name: Commit and push
         run: |
           set -euo pipefail
