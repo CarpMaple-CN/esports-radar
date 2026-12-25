@@ -174,12 +174,13 @@ function validate(d,g,code){
     new Set(rows.map(p=>String(p.id))).size!==rows.length)throw Error('分片格式或地区不符');
   return d;
 }
-async function getJSON(url,signal){
+async function getJSON(url,signal,trace){
   const ctrl=new AbortController(), cancel=()=>ctrl.abort();
   signal?.addEventListener('abort',cancel,{once:true});
   const timer=setTimeout(cancel,6000);
   try{
     const res=await fetch(url,{signal:ctrl.signal,cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'});
+    if(trace)trace.status=res.status;
     if(!res.ok)throw Error('HTTP '+res.status);
     return await res.json();
   }catch(err){
@@ -288,19 +289,44 @@ function useMeta(d){
   }
   syncRegions();
 }
+// 每次请求独立 URL。CDN 仍可能复用上游缓存，因此还要校验清单和分片版本。
+let nonce=0;
 async function remote(key,signal,verify){
   const errors=[];
   for(const [name,base] of sources()){
     if(signal.aborted)return;
+    const url=new URL(base+'/'+key+'.json');
+    url.searchParams.set('t',Date.now());
+    if(key==='meta' && url.hostname.endsWith('.jsdelivr.net'))
+      url.searchParams.set('cb',(++nonce)+'-'+Math.random().toString(36).slice(2));
+    const trace={};
     try{
-      const d=check(key,await getJSON(base+'/'+key+'.json?t='+Date.now(),signal));
+      const d=check(key,await getJSON(url.href,signal,trace));
       if(signal.aborted)return;
       verify(d);
       return {d,name,errors};
-    }catch(e){errors.push(name+' '+e.message)}
+    }catch(e){
+      if(signal.aborted)return;
+      const http=trace.status==null?'未取得 HTTP 状态码':
+        e.message.startsWith('HTTP ')?'':'HTTP '+trace.status;
+      errors.push([name,http,e.message,url.href].filter(Boolean).join(' '));
+    }
   }
   if(!signal.aborted)throw Error(errors.join(' · '));
 }
+function shardDiagnostics(errors=[]){
+  const box=diagnostics;
+  if(!errors.length){box.remove();return}
+  $('#routeInfo').after(box);
+  box.hidden=!errors.length;
+  box.open=false;
+  box.querySelector('div').textContent=errors.join('\n');
+}
+const diagnostics=document.createElement('details');
+diagnostics.id='shardDiagnostics';
+diagnostics.hidden=true;
+diagnostics.innerHTML='<summary>分片已切换线路 · 查看失败地址</summary><div style="white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;font-size:12px"></div>';
+
 // 索引本身没有时间戳，用本游戏的所有分片版本标记索引。
 function revision(g,m){
   return JSON.stringify(Object.entries(m?.games?.[g]||{}).sort(([a],[b])=>a.localeCompare(b))
@@ -325,11 +351,12 @@ async function shard(g,c,signal,manifest){
   const key=g+'/'+c, entry=manifest?.games?.[g]?.[c];
   const old=await local(key);
   if(signal.aborted)return;
-  if(entry?.status==='missing')return {d:old,name:old?'暂无该地区数据，显示历史缓存':'暂无该地区数据'};
-  if(old && stamp(old)>=Date.parse(entry?.last_updated))return {d:old,name:'本地缓存'};
+  if(g!=='cs2' && entry?.status==='missing')return {d:old,name:old?'暂无该地区数据，显示历史缓存':'暂无该地区数据'};
+  if(old && (g!=='cs2'||old.players.length>0) && stamp(old)>=Date.parse(entry?.last_updated))return {d:old,name:'本地缓存'};
   if(navigator.onLine===false)return {d:old,name:'离线'};
   if(!pending.has(key)){
     const job=remote(key,signal,d=>{
+      if(g==='cs2'&&!d.players.length&&(c==='GLOBAL'||entry?.count>0))throw Error('分片意外为空');
       if(stamp(d)<Date.parse(entry?.last_updated)||old&&stamp(d)<stamp(old))throw Error('线路数据版本过旧');
     }).then(result=>{
       if(!signal.aborted)remember(key,result.d);
@@ -346,6 +373,7 @@ async function load(){
   attempted.clear();
   const signal=request.signal, g=game, c=chosen[g], key=g+'/'+c;
   problems={};
+  shardDiagnostics();
   report('reset','');
   loading=true;
   $('#reload').disabled=true;
@@ -368,28 +396,40 @@ async function load(){
     let manifest,route='';
     try{
       const result=await remote('meta',signal,d=>{
-        if(meta&&stamp(d)<stamp(meta))throw Error('清单版本过旧');
+        const entry=d.games?.[g]?.[c];
+        const known=meta?.games?.[g]?.[c];
+        const floor=Math.max(Date.parse(known?.last_updated)||0,current?stamp(current):0);
+        if(!d.games?.[g] || (meta && stamp(d)<stamp(meta)) ||
+           (Date.parse(entry?.last_updated)||0)<floor)throw Error('清单版本过旧');
+        if(g==='cs2' && (!entry || entry.status==='missing' ||
+            !Number.isFinite(Date.parse(entry.last_updated)) || (c==='GLOBAL' && !entry.count)))
+          throw Error('清单缺少 '+key);
       });
       if(signal.aborted)return;
       manifest=remember('meta',result.d);
       route=result.name;
       useMeta(manifest);
-      report('meta',result.errors.join(' · '));
-    }catch(e){report('meta','地区清单 · '+e.message)}
+    }catch(e){
+      if(signal.aborted)return;
+      report('meta','地区清单 · '+e.message);
+    }
     if(signal.aborted)return;
     localIndex.then(()=>{if(!signal.aborted)refreshIndex(g,signal,manifest)});
-    if(!manifest&&current)return;
+    if(!manifest&&current&&g!=='cs2')return;
     const result=await shard(g,c,signal,manifest);
     if(signal.aborted)return;
-    report('shard',result.errors?.join(' · '));
+    if(g==='cs2'){
+      shardDiagnostics(result.errors);
+      if(!manifest)report('meta','已直接读取分片，清单暂不可用');
+    }
     showData(result.d,result.name==='本地缓存'?route+' · 缓存已同步':result.name);
   }catch(e){
-    if(!signal.aborted)report('shard',e.message+(current?' · 保留上次数据':''));
+    if(!signal.aborted)report('shard',key+'.json · '+e.message+(current?' · 保留上次数据':''));
   }finally{
     if(!signal.aborted){
       loading=false;
       $('#reload').disabled=false;
-      if(!current)showData(null,'暂无该地区数据');
+      if(!current)showData(null,g==='cs2'&&problems.shard?'分片获取失败':'暂无该地区数据');
       else if(pk.hidden)emptyState();
     }
   }
@@ -397,7 +437,7 @@ async function load(){
 function emptyState(){
   const empty=$('#empty'), q=search.value.trim();
   empty.hidden=!!$('#list').childElementCount;
-  empty.textContent=q?'没有匹配的选手或战队':loading&&!current?'正在读取榜单…':'暂无该地区数据';
+  empty.textContent=q?'没有匹配的选手或战队':loading&&!current?'正在读取榜单…':game==='cs2'&&problems.shard?'分片获取失败，请查看上方地址及状态码':'暂无该地区数据';
 }
 function roster(){
   const map=new Map();
