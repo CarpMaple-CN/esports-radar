@@ -4,6 +4,7 @@ import gzip
 import io
 import json
 import logging
+import os
 import re
 import time
 from collections import defaultdict, Counter
@@ -12,7 +13,11 @@ from statistics import quantiles
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-WINDOW_DAYS = 90
+WINDOW = os.getenv("CS2_WINDOW", "90")
+if WINDOW not in ("30", "90", "all"):
+    raise ValueError("CS2_WINDOW must be 30, 90 or all")
+WINDOW_DAYS = None if WINDOW == "all" else int(WINDOW)
+ARCHIVE = "cs2_archive.json.gz"
 MIN_MAPS = 10
 MIN_ROUNDS = 200
 REQUIRE_ADR = True
@@ -88,12 +93,60 @@ def match_time(row):
         return None
 
 
+def archive(path, tables, now):
+    """Cito API / cs2-api.org, CC BY 4.0. Merge completed rows before ranking."""
+    old = [[], [], []]
+    if path.exists():
+        with gzip.open(path, "rt", encoding="utf8") as f:
+            data = json.load(f)
+        old = data["tables"]
+        if data["version"] != 1 or len(old) != 3 or not all(old):
+            raise ValueError("Invalid CS2 archive")
+    keys = ("match_id", "map_id", "player_id")
+    merged = []
+    for i, (history, fresh) in enumerate(zip(old, tables, strict=True)):
+        def key(r):
+            return tuple(r[k] for k in keys[:i+1])
+        rows = {key(r): r.copy() for r in history}
+        accepted = 0
+        for row in fresh:
+            uid = key(row)
+            if not all(uid) or (i and uid[:-1] not in merged[i-1]):
+                continue
+            if i == 0 and not ((dt := match_time(row)) and dt <= now):
+                continue
+            if i == 1 and row["status"] != "completed":
+                continue
+            if None in row or None in row.values():
+                raise ValueError("Malformed Cito CSV")
+            current = rows.setdefault(uid, {})
+            current.update({k: v for k, v in row.items()
+                            if k not in current or v.strip() not in ("", "--", "N/A")})
+            accepted += 1
+        if not accepted:
+            raise ValueError(f"Empty Cito table {i}")
+        merged.append(rows)
+    result = [list(rows.values()) for rows in merged]
+    print("[archive] matches/maps/player_maps", list(map(len, result)),
+          "new_matches", len(result[0])-len(old[0]))
+    if result != old:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as out, gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0) as gz:
+            for part in json.JSONEncoder(separators=(",", ":")).iterencode(
+                    dict(version=1, credit="Cito API / cs2-api.org CC BY 4.0, merged snapshots", tables=result)):
+                gz.write(part.encode())
+        tmp.replace(path)
+    return result
+
+
 def get_window(matches, now=None):
     now = now or datetime.now(timezone.utc)
     latest = max((dt for row in matches if (dt := match_time(row)) and dt <= now), default=None)
     if latest is None:
         raise ValueError("Cito 无有效比赛日期")
-    earliest = latest - timedelta(days=WINDOW_DAYS)
+    earliest = (latest - timedelta(days=WINDOW_DAYS) if WINDOW_DAYS else
+                min(dt for r in matches if (dt := match_time(r)) and dt <= now))
     print(f"[cs2] window UTC {earliest.isoformat()} .. {latest.isoformat()}")
     if now - latest > timedelta(days=STALE_WARNING_DAYS):
         print(f"::warning::Cito 快照滞后 {(now-latest).total_seconds()/86400:.1f} 天")
@@ -340,7 +393,9 @@ def enrich(players, cache):
 
 def run(stage, api):
     sha, tables = download()
-    results = aggregate_both(tables, datetime.now(timezone.utc), api)
+    cutoff = datetime.now(timezone.utc)
+    tables = archive(api.ROOT / "data" / ARCHIVE, tables, cutoff)
+    results = aggregate_both(tables, cutoff, api)
     results = {mode: result for mode, result in results.items() if result}
     if not results:
         raise ValueError("CS2 两种模式均无有效数据")
@@ -372,7 +427,8 @@ def run(stage, api):
                 continue
             rows = [p for p in ranked if code == "GLOBAL" or p["Country"] == code][:limit]
             payload = dict(game=mode, country=code, count=len(rows), limit=limit, players=rows,
-                           period_days=WINDOW_DAYS, tier1_only=mode=="cs2" and TIER1_ONLY,
+                           period_days=WINDOW_DAYS or (last.date()-first.date()).days+1,
+                           archive_window=WINDOW, tier1_only=mode=="cs2" and TIER1_ONLY,
                            eligible_count=len(ranked), last_updated=timestamp, is_demo=False,
                            source=f"https://github.com/{REPO}/tree/{sha}",
                            credit="Cito API / cs2-api.org (CC BY 4.0), aggregated; Liquipedia contributors",
@@ -386,3 +442,4 @@ def run(stage, api):
                 "game": mode, "last_updated": timestamp, "count": len(ranked),
                 "players": [{k: p[k] for k in fields} for p in ranked]})
     return complete and len(results) == 2 and any(p["Country"] != UNKNOWN for p in players)
+
