@@ -1,5 +1,5 @@
 {
-  "version": 1028,
-  "update_log": "Add files via upload",
-  "download_url": "https://github.com/CarpMaple-CN/esports-radar/releases/download/v1028/app-debug.apk"
+  "version": 1029,
+  "update_log": "V2.1.1 修复CDN旧缓存、CS2空榜及网络错误诊断",
+  "download_url": "https://github.com/CarpMaple-CN/esports-radar/releases/download/v1029/app-debug.apk"
 }
