@@ -12,21 +12,23 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit, parse_qs
+from urllib.parse import urljoin, urlsplit, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
+VAL_WINDOW_DAYS = 90
+VAL_EXTENDED_DAYS = 180
+VAL_MAX_WINDOW_DAYS = 365
 VAL_MIN_ROUNDS = 250
 VAL_MIN_MAPS = 10
-VAL_TIMESPAN = "90d"
-VAL_REQUIRE_TEAM = True
+VAL_MIN_ELIGIBLE_PLAYERS = 100
+VAL_MIN_PUBLISH = 50
 VAL_VCT_ONLY = True
+VAL_REQUIRE_TEAM = True
 INVALID_TEAMS = {"", "-", "--", "—", "n/a", "none", "unknown", "未标注",
                  "free agent", "unsigned", "lft"}
-VLR_PARAMS = {"span": VAL_TIMESPAN, "min_rounds": VAL_MIN_ROUNDS,
-              "sort": "rating", "dir": "desc"}
-if VAL_VCT_ONLY:
-    VLR_PARAMS["tier[]"] = "vct"
-VLR = "https://www.vlr.gg/stats?" + urlencode(VLR_PARAMS)
+BASE = "https://www.vlr.gg"
+VLR = BASE + "/events/?tier=60"
+
 
 # Field: (zero point, saturation point, weight). Lower DPR is better.
 RULES = {
@@ -143,6 +145,8 @@ class Client:
         self.blocked = response.status_code in (401, 403, 429) or "Just a moment..." in response.text[:1000]
         if self.blocked or response.status_code != 200:
             raise RuntimeError(f"HTTP {response.status_code} 请求失败或被拦截 {url}")
+        if urlsplit(response.url).path.rstrip("/") != urlsplit(url).path.rstrip("/"):
+            raise ValueError(f"意外重定向 {url} -> {response.url}")
         return BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
 
 
@@ -151,68 +155,286 @@ def country(value):
     return ALIASES.get(value, value)
 
 
-def verify_vlr_filters(soup):
-    def value(selector):
-        node = soup.select_one(selector)
-        return node.get("value") if node else None
-
-    span = value('input[name="span"][checked]')
-    minimum = safe_int(value('input[name="min_rounds"]'), 0)
-    tiers = {el.get("value", "") for el in soup.select('input[name="tier[]"][checked]')}
-    print(f"[vlr] span={span} min_rounds={minimum} tiers={sorted(tiers)}")
-    return (span == VAL_TIMESPAN and minimum >= VAL_MIN_ROUNDS
-            and (not VAL_VCT_ONLY or tiers == {"vct"}))
+DENY = re.compile(r"challengers?|game[\s-]*changers?|ascension|qualifi|open|last chance|\blcq\b|academy|showmatch", re.I)
+ALLOW = re.compile(
+    r"^(?:VCT(?:\s+20\d\d)?[\s:-]+(?:China|Pacific|Americas?|EMEA)"
+    r"(?:[\s:-]+(?:Stage\s*[12]|Kickoff|Split\s*[12]|League))?"
+    r"|VCT(?:\s+20\d\d)?[\s:-]+Kickoff(?:[\s:-]+(?:China|Pacific|Americas?|EMEA))?"
+    r"|(?:Valorant |VCT )?(?:Masters(?: [\w.'-]+){0,4}|Champions))"
+    r"(?: 20\d\d)?$", re.I)
 
 
-def vlr_page(soup):
-    rows = []
-    for tr in soup.select("tbody tr"):
-        link = tr.select_one('a[href^="/player/"]')
-        if not link:
+def official(name):
+    return bool(ALLOW.fullmatch(name) and not DENY.search(name))
+
+
+def text(node, selector):
+    el = node.select_one(selector)
+    return el.get_text(" ", strip=True) if el else ""
+
+
+def end_date(label, name):
+    # VLR often omits the year. Only infer it from official titles, never the system year.
+    part = re.split(r"[—–-]", label)[-1].strip()
+    year = re.search(r"\b20\d\d\b", part) or re.search(r"\b20\d\d\b", name)
+    month = re.search(r"[A-Za-z]{3}", part) or re.search(r"[A-Za-z]{3}", label)
+    day = re.search(r"\b\d{1,2}\b", part)
+    if year and month and day:
+        try:
+            return datetime.strptime(f"{year[0]} {month[0]} {day[0]}", "%Y %b %d").date()
+        except ValueError:
+            pass
+    return None
+
+
+def events(soup):
+    seen = set()
+    cards = soup.select("a.event-item[href]")
+    if not cards:
+        raise ValueError("赛事列表结构异常，找不到 event-item")
+    for card in cards:
+        status = text(card, ".event-item-desc-item-status").lower()
+        name = " ".join(text(card, ".event-item-title").split())
+        path = urlsplit(card["href"]).path
+        match = re.fullmatch(r"/event/(\d+)/[^/]+/?", path)
+        if not match or match[1] in seen or status not in {"ongoing", "completed"} or (VAL_VCT_ONLY and not official(name)):
             continue
-        cells = {td["data-col"]: td.get_text(strip=True) for td in tr.select("td[data-col]")}
-        flag = link.select_one(".flag")
-        code = next((c[4:] for c in flag["class"] if c.startswith("mod-")), "") if flag else ""
-        team = link.select_one(".st-pl-country")
-        name = link.select_one(".st-pl-name")
-        team_name = team.get_text(strip=True) if team else ""
-        rounds = safe_int(cells.get("rnd", "").replace(",", ""), 0)
-        maps = safe_int(cells.get("maps"), 0)
-        if rounds < VAL_MIN_ROUNDS or maps < VAL_MIN_MAPS:
-            continue
-        if VAL_REQUIRE_TEAM and team_name.casefold() in INVALID_TEAMS:
-            continue
-        rows.append({"id": link["href"].split("/")[2], "Country": country(code),
-                     "Name": name.get_text(strip=True) if name else "",
-                     "Team": team_name, "maps": maps, "rounds": rounds,
-                     **{k: cells.get(col) for k, col in zip(RULES["valorant"],
-                         ("rating", "acs", "kd", "kast", "adr", "hsp"))}})
+        seen.add(match[1])
+        label = re.sub(r"\s*Dates$", "", text(card, ".mod-dates"), flags=re.I)
+        yield match[1], name, status, label, BASE + path.replace("/event/", "/event/stats/", 1)
+
+
+def decay(age):
+    if age < 0 or age > VAL_MAX_WINDOW_DAYS:
+        raise ValueError("日期超出有效范围")
+    return 1.0 if age <= 30 else .95 if age <= 60 else .90 if age <= 90 else .75 if age <= 180 else .50
+
+
+def flag_code(link):
+    flag = link.select_one(".flag")
+    for cls in flag.get("class", []) if flag else []:
+        if cls.startswith("mod-"):
+            code = country(cls[4:])
+            if re.fullmatch("[A-Z]{2}", code) and code not in {"XX", "UN", "EU", "ZZ"}:
+                return code
+    return "UNKNOWN"
+
+
+def event_pages(client, url, selector):
+    pending, visited = {1: url}, set()
+    while pending:
+        n = min(pending)
+        if len(visited) >= 20:
+            raise ValueError("VLR 分页超过上限")
+        link = pending.pop(n)
+        visited.add(n)
+        soup = client.page(link)
+        if not soup.select_one(selector):
+            raise ValueError(f"页面缺少 {selector}: {link}")
+        yield soup
+        for a in soup.select('a[href*="page="]'):
+            target = urljoin(link, a["href"])
+            parsed = urlsplit(target)
+            if (parsed.scheme != "https" or parsed.netloc != "www.vlr.gg" or
+                    parsed.path.rstrip("/") != urlsplit(url).path.rstrip("/")):
+                continue
+            page = safe_int(parse_qs(parsed.query).get("page", [""])[0], 0)
+            if page > 0 and page not in visited:
+                pending[page] = target
+
+
+def discover(client, today):
+    seen = set()
+    candidates = []
+    for soup in event_pages(client, VLR, "a.event-item"):
+        past = False
+        for eid, name, status, label, url in events(soup):
+            if eid in seen:
+                continue
+            seen.add(eid)
+            end = end_date(label, name)
+            # List dates are only a coarse prefilter. Confirm boundaries from UTC timestamps.
+            if status == "completed" and end and (today-end).days > VAL_MAX_WINDOW_DAYS+2:
+                past = True
+                continue
+            candidates.append((eid, name, url, end if status == "completed" else None))
+        if past:
+            break
+    if not candidates:
+        raise ValueError("未找到白名单 VCT 赛事")
+    return candidates
+
+
+def schedule(client, url, today):
+    matches = {}
+    schedule_url = url.replace("/event/stats/", "/event/matches/") + "/?series_id=all"
+    for soup in event_pages(client, schedule_url, "a.match-item"):
+        for a in soup.select("a.match-item[href]"):
+            m = re.match(r"^/(\d+)/", a["href"])
+            if m and a.select_one(".mod-completed"):
+                matches[m[1]] = a["href"]
+    if not matches:
+        return None, set()
+    final = client.page(BASE + matches[next(reversed(matches))])
+    stamp = final.select_one(".match-header-date [data-utc-ts]")
+    if not stamp:
+        raise ValueError(f"比赛缺少 UTC 日期: {url}")
+    dt = datetime.fromisoformat(stamp["data-utc-ts"].replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    end = dt.astimezone(timezone.utc).date()
+    if end > today:
+        raise ValueError(f"已结束比赛的日期异常: {end}")
+    return end, set(matches)
+
+
+def event_rows(client, eid, url):
+    rows, raw = {}, set()
+    for soup in event_pages(client, url, "tbody tr"):
+        before = len(raw)
+        for tr in soup.select("tbody tr"):
+            link = tr.select_one('a[href^="/player/"]')
+            if not link:
+                continue
+            pid = link["href"].split("/")[2]
+            if not pid.isdigit() or pid in raw:
+                continue
+            raw.add(pid)
+            cells = {td["data-col"]: td.get_text(strip=True).replace(",", "")
+                     for td in tr.select("td[data-col]")}
+            p = {"id": pid, "Name": text(link, ".st-pl-name"),
+                 "Team": text(link, ".st-pl-country"), "Country": flag_code(link),
+                 "profile": link["href"], "maps": safe_int(cells.get("maps"), 0),
+                 "rounds": safe_int(cells.get("rnd"), 0)}
+            for key, col in zip(RULES["valorant"], ("rating", "acs", "kd", "kast", "adr", "hsp")):
+                v = safe_float(cells.get(col))
+                high = 100 if key in {"HS%", "KAST"} else 1000 if key in {"ACS", "ADR"} else 10
+                p[key] = v if v is not None and 0 <= v <= high else None
+            if p["rounds"] <= 0 or p["maps"] <= 0 or not valid_rating(p, eid):
+                continue
+            if VAL_REQUIRE_TEAM and p["Team"].casefold() in INVALID_TEAMS:
+                continue
+            rows[pid] = p
+        if len(raw) == before:
+            raise ValueError(f"{eid} 统计分页重复或为空")
+    if not rows:
+        raise ValueError(f"{eid} 无有效统计")
+    print(f"[vct/event] id={eid} raw={len(raw)} valid={len(rows)}")
     return rows
 
 
-def paginate(client, game, url):
-    seen_pages, end = set(), 1
-    for n in range(1, 151):
-        soup = client.page(url if n == 1 else f"{url}&page={n}")
-        if not verify_vlr_filters(soup):
-            raise ValueError(f"page={n} VLR 筛选回显不符，要求 {VAL_TIMESPAN} "
-                             f"min_rounds={VAL_MIN_ROUNDS} VCT_ONLY={VAL_VCT_ONLY}")
-        raw = tuple(a["href"].split("/")[2] for a in
-                    soup.select('tbody tr a[href^="/player/"]'))
-        if not raw or raw in seen_pages:
-            raise ValueError(f"page={n} 原始页面为空或重复")
-        seen_pages.add(raw)
-        valid = [p for p in vlr_page(soup) if valid_rating(p, n)]
-        print(f"[vlr] page={n} raw={len(raw)} eligible={len(valid)}")
-        links = [safe_int(parse_qs(urlsplit(a["href"]).query).get("page", [""])[0], 0)
-                 for a in soup.select('a[href*="page="]')]
-        end = max([end, *links])
-        if len(raw) >= 100 and not any(links) and n >= end:
-            raise ValueError("未找到分页链接，不能确认榜单完整")
-        yield valid
-        if n >= end:
-            return
-    raise ValueError("分页超过上限")
+def last_team(client, samples):
+    # Player match history is newest first. Restrict transfers to included match IDs.
+    latest = samples[0][1]
+    if len({p["Team"].casefold() for _, p in samples}) == 1:
+        return latest["Team"]
+    ids = set().union(*(event["matches"] for event, _ in samples))
+    url = BASE + latest["profile"].replace("/player/", "/player/matches/", 1)
+    for soup in event_pages(client, url, "a.m-item"):
+        for a in soup.select("a.m-item[href]"):
+            m = re.match(r"^/(\d+)/", a["href"])
+            if m and m[1] in ids:
+                tag = text(a, ".m-item-team:not(.mod-right) .m-item-team-tag")
+                if tag.casefold() not in INVALID_TEAMS:
+                    return tag
+    raise ValueError(f"无法核实转会后的战队 id={latest['id']}")
+
+
+def aggregate_vct(included):
+    groups = {}
+    for event in sorted(included, key=lambda e: e["end"], reverse=True):
+        for pid, p in event["rows"].items():
+            groups.setdefault(pid, []).append((event, p))
+    ranked = []
+    for pid, samples in groups.items():
+        rounds = sum(p["rounds"] for _, p in samples)
+        maps = sum(p["maps"] for _, p in samples)
+        if rounds < VAL_MIN_ROUNDS or maps < VAL_MIN_MAPS:
+            continue
+        newest = samples[0][1]
+        player = dict(id=pid, Name=newest["Name"], Team=newest["Team"],
+                      Country=newest["Country"], rounds=rounds, maps=maps)
+        for key in RULES["valorant"]:
+            numerator = denominator = 0
+            for event, p in samples:
+                if p[key] is None:
+                    continue
+                w = p["rounds"] * decay(event["age"])
+                numerator += p[key] * w
+                denominator += w
+            player[key] = numerator / denominator if denominator else None
+        scored("valorant", player)
+        for key in RULES["valorant"]:
+            if player[key] is not None:
+                player[key] = round(player[key], 4)
+        ranked.append(player)
+    ranked.sort(key=lambda p: (-p["Power Score"], -p["Rating"], p["id"]))
+    return ranked, groups
+
+
+def build_vct(client, today):
+    candidates = discover(client, today)
+    loaded, checked = {}, set()
+    for days in (VAL_WINDOW_DAYS, VAL_EXTENDED_DAYS, VAL_MAX_WINDOW_DAYS):
+        for eid, name, url, approx in candidates:
+            if eid in checked or (approx and (today-approx).days > days+2):
+                continue
+            checked.add(eid)
+            end, matches = schedule(client, url, today)
+            if end is None:
+                print(f"[vct] 尚无完赛记录 {name}")
+                continue
+            loaded[eid] = dict(name=name, end=end, age=(today-end).days, matches=matches, url=url)
+        included = []
+        for eid, event in loaded.items():
+            if event["age"] > days:
+                continue
+            if "rows" not in event:
+                print(f"[vct] {event['name']} UTC={event['end']} weight={decay(event['age'])}")
+                event["rows"] = event_rows(client, eid, event["url"])
+            included.append(event)
+        ranked, groups = aggregate_vct(included)
+        print(f"[vct/window] days={days} events={len(included)} eligible={len(ranked)}")
+        if len(ranked) >= VAL_MIN_ELIGIBLE_PLAYERS:
+            break
+    if len(ranked) < VAL_MIN_PUBLISH:
+        raise ValueError(f"eligible={len(ranked)} < {VAL_MIN_PUBLISH}")
+    if not any(p["Country"] in COUNTRIES for p in ranked):
+        raise ValueError("未识别到任何支持的国旗")
+    for p in ranked:
+        p["Team"] = last_team(client, groups[p["id"]])
+    for code in ("CN", "BR", "KR", "RU"):
+        region = [p for p in ranked if p["Country"] == code]
+        for i, p in enumerate(region[:LIMITS[code]], 1):
+            if p["Name"].casefold() in {"zmjjkk", "aspas", "t3xture", "something"}:
+                print(f"[vct/check] {code} #{i} {p['Name']} {p['Team']} rounds={p['rounds']} maps={p['maps']}")
+    names = [e["name"] for e in included]
+    print(f"[vct/selected] days={days} eligible={len(ranked)} events={names}")
+    return ranked, days, names
+
+
+def stage_vct(client, stage):
+    try:
+        today = datetime.now(timezone.utc).date()
+        ranked, days, names = build_vct(client, today)
+        stage.mkdir(parents=True, exist_ok=True)
+        timestamp = now()
+        with tempfile.TemporaryDirectory(dir=stage) as tmp:
+            for code, limit in LIMITS.items():
+                rows = [p for p in ranked if code == "GLOBAL" or p["Country"] == code][:limit]
+                data = dict(game="valorant", country=code, last_updated=timestamp,
+                            period_days=days, events=names, as_of=today.isoformat(),
+                            source=VLR, vct_only=VAL_VCT_ONLY, is_demo=False,
+                            limit=limit, count=len(rows), players=rows)
+                write_json(Path(tmp) / f"{code}.json", data)
+                print(f"[valorant/{code}] {len(rows)}/{limit}")
+            os.replace(tmp, stage / "valorant")
+        return True
+    except Exception as exc:
+        print(f"::warning::[valorant] {exc}，保留历史数据")
+        return False
+
+
 
 
 def collect(game, client, stage):
@@ -221,41 +443,7 @@ def collect(game, client, stage):
             logging.error("CS2 client blocked")
             return False
         return run(game, stage)
-    url = VLR
-    groups = {code: {} for code in LIMITS}
-    complete = True
-    try:
-        for batch in paginate(client, game, url):
-            for p in batch:
-                if p["id"] in groups["GLOBAL"]:
-                    continue
-                scored(game, p)
-                groups["GLOBAL"][p["id"]] = p
-                if p["Country"] in COUNTRIES:
-                    groups[p["Country"]].setdefault(p["id"], p)
-    except Exception as exc:
-        print(f"::warning::[{game}] {exc}，保留历史数据")
-        return False
-    if not groups["GLOBAL"] or not any(groups[c] for c in COUNTRIES):
-        logging.error("[%s] 无有效选手或无法识别国家，保留历史数据", game)
-        return False
-
-    print(f"[valorant] eligible={len(groups['GLOBAL'])}")
-    for code, limit in LIMITS.items():
-        if client.blocked:
-            return False
-        try:
-            players = sorted(groups[code].values(),
-                             key=lambda p: (-p["Power Score"], -p["Rating"], p["id"]))[:limit]
-            payload = {"game": game, "country": code, "last_updated": now(),
-                       "source": url, "period_days": int(VAL_TIMESPAN.rstrip("d")), "vct_only": VAL_VCT_ONLY, "is_demo": False,
-                       "limit": limit, "count": len(players), "players": players}
-            write_json(stage / game / f"{code}.json", payload)
-            print(f"[{game}/{code}] {len(players)}/{limit}")
-        except Exception as exc:
-            complete = False
-            logging.error("[%s/%s] 保留原榜单：%s", game, code, exc)
-    return complete
+    return stage_vct(client, stage)
 
 
 def search_index(game, shards):
@@ -269,6 +457,32 @@ def search_index(game, shards):
     return {"game": game, "count": len(players), "players": players}
 
 
+def valid_vct_stage(stage):
+    # Publication runs in a separate job. Reject incomplete or mixed artifacts.
+    try:
+        stamp = None
+        for code, limit in LIMITS.items():
+            d = json.loads((stage / "valorant" / f"{code}.json").read_text(encoding="utf8"))
+            rows = d["players"]
+            if (d["game"] != "valorant" or d["country"] != code or d["is_demo"]
+                    or not d["events"] or not d["as_of"] or not d["last_updated"]
+                    or d["count"] != len(rows) or len(rows) > limit
+                    or (code == "GLOBAL" and len(rows) < VAL_MIN_PUBLISH)):
+                return False
+            signature = (d["last_updated"], d["period_days"], d["events"], d["as_of"])
+            if stamp and signature != stamp:
+                return False
+            stamp = signature
+            if len({p["id"] for p in rows}) != len(rows) or any(
+                    not p["id"] or not 0 <= p["Power Score"] <= 100 or
+                    (code != "GLOBAL" and p["Country"] != code) for p in rows):
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        print(f"::warning::[valorant] 分片未就绪 {exc}")
+        return False
+
+
 def publish(stage, games):
     cache = stage / "cs2_nationality_cache.json"
     if "cs2" in games and cache.is_file():
@@ -278,6 +492,9 @@ def publish(stage, games):
     meta.update(last_updated=now(), countries=COUNTRIES)
     changed = 0
     for game in games:
+        if game == "valorant" and not valid_vct_stage(stage):
+            print("::warning::[publish/valorant] updated=0/24 保留历史数据")
+            continue
         shards = []
         entries = meta["games"][game] = {}
         for code in LIMITS:
@@ -309,12 +526,18 @@ def publish(stage, games):
             for field in ("first_match", "last_match", "period_days", "tier1_only", "vct_only"):
                 if field in data:
                     entry[field] = data[field]
+            if game == "valorant" and code == "GLOBAL":
+                entry.update(events=data["events"], as_of=data["as_of"])
         index = DATA / game / "search_index.json"
         updated = sum(e["status"] == "updated" for e in entries.values())
         if updated or not index.exists():
-            write_json(index, search_index(game, shards))
+            payload = search_index(game, shards)
+            write_json(index, payload)
+            if game == "valorant":
+                print(f"[vct/index] players={payload['count']}")
         print(f"[publish/{game}] updated={updated}/{len(entries)} GLOBAL={entries['GLOBAL']['count']}")
-    write_json(meta_path, meta)
+    if changed or "cs2" in games:
+        write_json(meta_path, meta)
     return changed
 
 
