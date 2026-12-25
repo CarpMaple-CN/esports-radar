@@ -31,6 +31,12 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install -r scraper/requirements.txt
+      - name: Install anonymous browser for Wanmei
+        if: env.GAME == 'cs2'
+        continue-on-error: true
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install chromium
       - name: Fetch game
         run: |
           mkdir -p out
@@ -54,7 +60,7 @@ jobs:
 
   update-cs2:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 115
     env:
       GAME: cs2
       CS2_WINDOW: ${{ inputs.cs2_window || '90' }}
