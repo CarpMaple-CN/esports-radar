@@ -1,4 +1,4 @@
-"""CS2 30-day leaderboard. Cito API / cs2-api.org, CC BY 4.0, aggregated."""
+"""CS2 snapshot leaderboard. Cito API / cs2-api.org, CC BY 4.0, aggregated."""
 import csv
 import gzip
 import io
@@ -12,10 +12,17 @@ from statistics import quantiles
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-MIN_MAPS = 5
+WINDOW_DAYS = 90
+MIN_MAPS = 10
+MIN_ROUNDS = 200
+REQUIRE_ADR = True
+EXCLUDE_ACADEMY = True
+TIER1_ONLY = True
+STALE_WARNING_DAYS = 7
+
 CACHE = "cs2_nationality_cache.json"
 REPO = "Cito-GG/cs2-dataset"
-UA = "EsportsRadar/2.1 (https://github.com/CarpMaple-CN/esports-radar)"
+UA = "EsportsRadar/2.2 (https://github.com/CarpMaple-CN/esports-radar)"
 BATCH = 20
 DELAY = 31
 UNKNOWN = "UNKNOWN"
@@ -41,24 +48,69 @@ def download():
             raise ValueError(f"{name} CSV schema changed")
         return list(table)
     return sha, (
-        rows("matches", "match_id starts_at status"),
+        rows("matches", "match_id starts_at status event_name"),
         rows("maps", "map_id match_id status duration_rounds"),
         rows("player_map_stats", "map_id match_id player_id player_name team_name rating adr kast kills deaths headshots")
     )
 
 
+ACADEMY = re.compile(
+    r"\b(?:academy|juniors?|reload|youth|u[- ]?(?:18|19|20|21)|youngsters|young ninjas)\b", re.I)
+EXCLUDED = re.compile(
+    r"\b(?:qualifiers?|qualifying|academy|junior|youth|challenger league|contenders|development league)\b", re.I)
+PREMIER = re.compile(
+    r"\b(?:IEM|Intel Extreme Masters|BLAST (?:Rivals|Open|Bounty)|ESL Pro League|"
+    r"PGL (?:Major|Masters)|ESL One|Esports World Cup|CS2 Major)\b", re.I)
+
+
+def is_academy_team(team_name):
+    return bool(ACADEMY.search((team_name or "").replace("_", " ")))
+
+
+def is_tier1_event(event_name):
+    name = (event_name or "").strip()
+    return bool(PREMIER.search(name) and not EXCLUDED.search(name))
+
+
+def match_time(row):
+    if row.get("status") != "completed" or not row.get("match_id"):
+        return None
+    try:
+        start = datetime.fromisoformat(row["starts_at"].replace("Z", "+00:00"))
+        return start.astimezone(timezone.utc) if start.tzinfo else None
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def get_window(matches, now=None):
+    now = now or datetime.now(timezone.utc)
+    latest = max((dt for row in matches if (dt := match_time(row)) and dt <= now), default=None)
+    if latest is None:
+        raise ValueError("Cito 无有效比赛日期")
+    earliest = latest - timedelta(days=WINDOW_DAYS)
+    print(f"[cs2] window UTC {earliest.isoformat()} .. {latest.isoformat()}")
+    if now - latest > timedelta(days=STALE_WARNING_DAYS):
+        print(f"::warning::Cito 快照滞后 {(now-latest).total_seconds()/86400:.1f} 天")
+    return earliest, latest
+
+
 def aggregate(tables, cutoff, api):
     matches, maps, stats = tables
+    earliest, latest_date = get_window(matches, cutoff)
     dates = {}
+    events = set()
     for row in matches:
-        if row["status"] != "completed":
+        start = match_time(row)
+        if not start or not earliest <= start <= latest_date:
             continue
-        try:
-            start = datetime.fromisoformat(row["starts_at"].replace("Z", "+00:00"))
-            if cutoff - timedelta(days=30) <= start <= cutoff:
-                dates[row["match_id"]] = start.astimezone(timezone.utc)
-        except (ValueError, TypeError, AttributeError):
+        event = row.get("event_name")
+        if TIER1_ONLY and not is_tier1_event(event):
             continue
+        if TIER1_ONLY and EXCLUDED.search(row.get("stage_name") or ""):
+            continue
+        dates[row["match_id"]] = start
+        events.add(event or "UNKNOWN")
+    print(f"[cs2] events={len(events)} matches={len(dates)}", sorted(events))
     rounds = {(m["match_id"], m["map_id"]): api.safe_int(m["duration_rounds"], 0)
               for m in maps if m["status"] == "completed" and m["match_id"] in dates}
     grouped = defaultdict(dict)
@@ -72,11 +124,18 @@ def aggregate(tables, cutoff, api):
         if rating is None or not 0 < rating <= 10:
             logging.warning("跳过无效 Rating %s %s", pid, key)
             continue
+        team = (r.get("team_name") or "").strip()
+        if not team or (EXCLUDE_ACADEMY and is_academy_team(team)):
+            continue
+        adr = api.safe_float(r.get("adr"))
+        if REQUIRE_ADR and (adr is None or not 0 < adr <= 1000):
+            continue
         grouped[pid].setdefault(key, (dates[key[0]], n, r))
 
     players, times = [], []
     for pid, items in grouped.items():
-        if len(items) < MIN_MAPS:
+        total_rounds = sum(n for _, n, _ in items.values())
+        if len(items) < MIN_MAPS or total_rounds < MIN_ROUNDS:
             continue
         latest = max(items.values(), key=lambda x: x[0])[2]
         sums, weights = Counter(), Counter()
@@ -107,20 +166,18 @@ def aggregate(tables, cutoff, api):
                         add("HS%", hs*kills, kills)
         p = {"id": pid, "Name": latest["player_name"].strip(),
              "Team": (latest["team_name"] or "").strip() or None,
-             "Country": UNKNOWN, "maps": len(items)}
+             "Country": UNKNOWN, "maps": len(items), "rounds": total_rounds}
         for field in api.RULES["cs2"]:
             p[field] = round(sums[field]/weights[field], 4) if weights[field] else None
         players.append(api.scored("cs2", p))
     if not players:
-        raise ValueError("近30天无合格选手，保留旧榜")
+        raise ValueError("CS2 窗口内无合格选手，保留旧榜")
     for field in api.RULES["cs2"]:
         vals = [p[field] for p in players if p[field] is not None]
         if len(vals) >= 2:
             q = quantiles(vals, n=100, method="inclusive")
             print(f"{field} n={len(vals)} P05/P50/P95:", *(round(q[i], 3) for i in (4,49,94)))
-    print("选手", len(players), "比赛覆盖 UTC", min(times), max(times))
-    if max(times) < cutoff - timedelta(days=3):
-        print("::warning::Cito 数据滞后，实际覆盖不足30天")
+    print(f"[cs2] eligible={len(players)} coverage UTC {min(times).isoformat()} .. {max(times).isoformat()}")
     return sorted(players, key=lambda p: (-p["Power Score"], -p["Rating"], p["id"])), min(times), max(times)
 
 # Common competitive regions and Liquipedia aliases. Only configured regions
@@ -282,10 +339,11 @@ def run(stage, api):
         if code != "GLOBAL" and (not complete or not known):
             continue  # 限流时只更新全球榜，避免清空国家旧榜。
         payload = dict(game="cs2", country=code, count=len(rows), limit=limit, players=rows,
-                       period_days=30, last_updated=timestamp, is_demo=False,
+                       period_days=WINDOW_DAYS, tier1_only=TIER1_ONLY, last_updated=timestamp, is_demo=False,
                        source=f"https://github.com/{REPO}/tree/{sha}",
                        credit="Cito API / cs2-api.org (CC BY 4.0), aggregated; Liquipedia contributors",
                        first_match=first.isoformat(), last_match=last.isoformat())
+        print(f"[cs2/{code}] {len(rows)}/{limit}")
         api.write_json(stage / "cs2" / f"{code}.json", payload)
     return complete and bool(known)
 

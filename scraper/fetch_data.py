@@ -1,4 +1,4 @@
-"""Python 3.10+. Percentages are percentage points. Valorant ranks by Rating, CS2 by Power Score."""
+"""Python 3.10+. Percentages are percentage points. Rank both games by Power Score."""
 import argparse
 import json
 import logging
@@ -12,9 +12,22 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
-VLR = "https://www.vlr.gg/stats/?span=90d&sort=rating&dir=desc"
+VAL_MIN_ROUNDS = 250
+VAL_MIN_MAPS = 10
+VAL_TIMESPAN = "90d"
+VAL_REQUIRE_TEAM = True
+VAL_VCT_ONLY = True
+INVALID_TEAMS = {"", "-", "--", "—", "n/a", "none", "unknown", "未标注",
+                 "free agent", "unsigned", "lft"}
+VLR_PARAMS = {"span": VAL_TIMESPAN, "min_rounds": VAL_MIN_ROUNDS,
+              "sort": "rating", "dir": "desc"}
+if VAL_VCT_ONLY:
+    VLR_PARAMS["tier[]"] = "vct"
+VLR = "https://www.vlr.gg/stats?" + urlencode(VLR_PARAMS)
+
 # Field: (zero point, saturation point, weight). Lower DPR is better.
 RULES = {
     "valorant": {"Rating": (.6, 1.6, 35), "ACS": (120, 340, 20),
@@ -138,6 +151,19 @@ def country(value):
     return ALIASES.get(value, value)
 
 
+def verify_vlr_filters(soup):
+    def value(selector):
+        node = soup.select_one(selector)
+        return node.get("value") if node else None
+
+    span = value('input[name="span"][checked]')
+    minimum = safe_int(value('input[name="min_rounds"]'), 0)
+    tiers = {el.get("value", "") for el in soup.select('input[name="tier[]"][checked]')}
+    print(f"[vlr] span={span} min_rounds={minimum} tiers={sorted(tiers)}")
+    return (span == VAL_TIMESPAN and minimum >= VAL_MIN_ROUNDS
+            and (not VAL_VCT_ONLY or tiers == {"vct"}))
+
+
 def vlr_page(soup):
     rows = []
     for tr in soup.select("tbody tr"):
@@ -149,40 +175,43 @@ def vlr_page(soup):
         code = next((c[4:] for c in flag["class"] if c.startswith("mod-")), "") if flag else ""
         team = link.select_one(".st-pl-country")
         name = link.select_one(".st-pl-name")
+        team_name = team.get_text(strip=True) if team else ""
+        rounds = safe_int(cells.get("rnd", "").replace(",", ""), 0)
+        maps = safe_int(cells.get("maps"), 0)
+        if rounds < VAL_MIN_ROUNDS or maps < VAL_MIN_MAPS:
+            continue
+        if VAL_REQUIRE_TEAM and team_name.casefold() in INVALID_TEAMS:
+            continue
         rows.append({"id": link["href"].split("/")[2], "Country": country(code),
                      "Name": name.get_text(strip=True) if name else "",
-                     "Team": (team.get_text(strip=True) if team else "") or "未标注",
+                     "Team": team_name, "maps": maps, "rounds": rounds,
                      **{k: cells.get(col) for k, col in zip(RULES["valorant"],
                          ("rating", "acs", "kd", "kast", "adr", "hsp"))}})
     return rows
 
 
 def paginate(client, game, url):
-    from urllib.parse import parse_qs, urlsplit
-    key = "page" if game == "valorant" else "offset"
-    parser = vlr_page
-    n = 1 if key == "page" else 0
-    seen_pages, end = set(), n
-    for page_no in range(1, 151):
-        soup = client.page(url + f"&{key}={n}")
-        batch = parser(soup)
-        if not batch:
-            raise ValueError(f"第 {page_no} 页缺少选手")
-        fingerprint = tuple(p["id"] for p in batch)
-        valid = [p for p in batch if valid_rating(p, page_no)]
-        if valid and fingerprint in seen_pages:
-            raise ValueError(f"分页重复 {page_no}")
-        if valid:
-            seen_pages.add(fingerprint)
-        links = [parse_qs(urlsplit(a["href"]).query).get(key, [""])[0]
-                 for a in soup.select(f'a[href*="{key}="]')]
-        end = max([end] + [safe_int(x, 0) for x in links])
-        if key == "page" and n == 1 and len(batch) >= 100 and end == n:
+    seen_pages, end = set(), 1
+    for n in range(1, 151):
+        soup = client.page(url if n == 1 else f"{url}&page={n}")
+        if not verify_vlr_filters(soup):
+            raise ValueError(f"page={n} VLR 筛选回显不符，要求 {VAL_TIMESPAN} "
+                             f"min_rounds={VAL_MIN_ROUNDS} VCT_ONLY={VAL_VCT_ONLY}")
+        raw = tuple(a["href"].split("/")[2] for a in
+                    soup.select('tbody tr a[href^="/player/"]'))
+        if not raw or raw in seen_pages:
+            raise ValueError(f"page={n} 原始页面为空或重复")
+        seen_pages.add(raw)
+        valid = [p for p in vlr_page(soup) if valid_rating(p, n)]
+        print(f"[vlr] page={n} raw={len(raw)} eligible={len(valid)}")
+        links = [safe_int(parse_qs(urlsplit(a["href"]).query).get("page", [""])[0], 0)
+                 for a in soup.select('a[href*="page="]')]
+        end = max([end, *links])
+        if len(raw) >= 100 and not any(links) and n >= end:
             raise ValueError("未找到分页链接，不能确认榜单完整")
         yield valid
         if n >= end:
             return
-        n += 1 if key == "page" else len(batch)
     raise ValueError("分页超过上限")
 
 
@@ -198,32 +227,28 @@ def collect(game, client, stage):
     try:
         for batch in paginate(client, game, url):
             for p in batch:
-                groups["GLOBAL"].setdefault(p["id"], p)
+                if p["id"] in groups["GLOBAL"]:
+                    continue
+                scored(game, p)
+                groups["GLOBAL"][p["id"]] = p
                 if p["Country"] in COUNTRIES:
                     groups[p["Country"]].setdefault(p["id"], p)
     except Exception as exc:
-        logging.error("[%s] 分页失败，保留历史数据：%s", game, exc)
+        print(f"::warning::[{game}] {exc}，保留历史数据")
         return False
     if not groups["GLOBAL"] or not any(groups[c] for c in COUNTRIES):
         logging.error("[%s] 无有效选手或无法识别国家，保留历史数据", game)
         return False
 
-    cache = {}
+    print(f"[valorant] eligible={len(groups['GLOBAL'])}")
     for code, limit in LIMITS.items():
         if client.blocked:
             return False
         try:
-            ranked = sorted(groups[code].values(),
-                            key=lambda p: (-p["Rating"], p["id"]))[:limit]
-            players = []
-            for row in ranked:
-                pid = row["id"]
-                if pid not in cache:
-                    p = row.copy()
-                    cache[pid] = scored(game, p)
-                players.append(cache[pid])
+            players = sorted(groups[code].values(),
+                             key=lambda p: (-p["Power Score"], -p["Rating"], p["id"]))[:limit]
             payload = {"game": game, "country": code, "last_updated": now(),
-                       "source": url, "period_days": 90, "is_demo": False,
+                       "source": url, "period_days": int(VAL_TIMESPAN.rstrip("d")), "vct_only": VAL_VCT_ONLY, "is_demo": False,
                        "limit": limit, "count": len(players), "players": players}
             write_json(stage / game / f"{code}.json", payload)
             print(f"[{game}/{code}] {len(players)}/{limit}")
@@ -281,9 +306,14 @@ def publish(stage, games):
             shards.append(data)
             entry.update(status="updated" if fresh else "stale", path=path,
                          last_updated=data["last_updated"], count=len(data["players"]))
+            for field in ("first_match", "last_match", "period_days", "tier1_only", "vct_only"):
+                if field in data:
+                    entry[field] = data[field]
         index = DATA / game / "search_index.json"
-        if shards or not index.exists():
+        updated = sum(e["status"] == "updated" for e in entries.values())
+        if updated or not index.exists():
             write_json(index, search_index(game, shards))
+        print(f"[publish/{game}] updated={updated}/{len(entries)} GLOBAL={entries['GLOBAL']['count']}")
     write_json(meta_path, meta)
     return changed
 
