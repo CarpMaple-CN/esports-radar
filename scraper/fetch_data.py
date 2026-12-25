@@ -1,4 +1,4 @@
-"""Python 3.10+. Percentages are percentage points. Rank by Rating."""
+"""Python 3.10+. Percentages are percentage points. Valorant ranks by Rating, CS2 by Power Score."""
 import argparse
 import json
 import logging
@@ -10,20 +10,19 @@ import re
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 VLR = "https://www.vlr.gg/stats/?span=90d&sort=rating&dir=desc"
-HLTV = "https://www.hltv.org/stats/players"
 # Field: (zero point, saturation point, weight). Lower DPR is better.
 RULES = {
     "valorant": {"Rating": (.6, 1.6, 35), "ACS": (120, 340, 20),
                  "K/D": (.5, 1.9, 15), "KAST": (50, 90, 15),
                  "ADR": (80, 220, 10), "HS%": (5, 50, 5)},
-    "cs2": {"Rating": (.6, 1.55, 35), "Impact": (.5, 1.8, 20),
-            "KPR": (.35, 1, 15), "DPR": (.9, .4, 10),
-            "ADR": (45, 110, 10), "KAST": (50, 90, 10)}
+    "cs2": {"Rating": (.8, 1.3, 35), "ADR": (50, 100, 20),
+            "KPR": (.4, .9, 15), "KAST": (58, 84, 15),
+            "DPR": (.82, .42, 10), "HS%": (25, 80, 5)}
 }
 
 
@@ -75,23 +74,6 @@ def scored(game, player):
         score += weight * max(0, min(1, (v - low) / (high - low)))
     player["Power Score"] = round(100 * score / weights, 2)
     return player
-
-
-def detail(soup):
-    labels = {"impact": "Impact", "kills per round": "KPR", "deaths per round": "DPR",
-              "damage per round": "ADR", "adr": "ADR", "kast": "KAST",
-              "kpr": "KPR", "dpr": "DPR"}
-    result = {}
-    for node in soup.select(".stats-row, .summaryStatBreakdown, .summaryStat"):
-        parts = list(node.stripped_strings)
-        for label in parts:
-            key = labels.get(label.lower())
-            if key:
-                values = [x for x in parts if re.fullmatch(r"\d+(?:\.\d+)?%?", x)]
-                if len(values) == 1:
-                    result[key] = values[0]
-    return result
-
 
 
 COUNTRIES = {
@@ -175,28 +157,10 @@ def vlr_page(soup):
     return rows
 
 
-def hltv_page(soup):
-    rows = []
-    for tr in soup.select("tbody tr"):
-        link = tr.select_one('a[href^="/stats/players/"]')
-        if not link:
-            continue
-        path = link["href"].split("?")[0]
-        flag = link.parent.select_one("img.flag, img[src*='/flags/']")
-        match = re.search(r"/([a-z]{2})\.(?:svg|gif|png)", flag.get("src", ""), re.I) if flag else None
-        team = tr.select_one(".teamCol img, a[href*='/teams/'] img")
-        rows.append({"id": path.split("/")[3], "path": path,
-                     "Country": country(match[1]) if match else "",
-                     "Name": link.get_text(strip=True),
-                     "Team": (team.get("title") or team.get("alt")) if team else "未标注",
-                     "Rating": tr.select("td")[-1].get_text(strip=True)})
-    return rows
-
-
 def paginate(client, game, url):
     from urllib.parse import parse_qs, urlsplit
     key = "page" if game == "valorant" else "offset"
-    parser = vlr_page if game == "valorant" else hltv_page
+    parser = vlr_page
     n = 1 if key == "page" else 0
     seen_pages, end = set(), n
     for page_no in range(1, 151):
@@ -223,9 +187,12 @@ def paginate(client, game, url):
 
 
 def collect(game, client, stage):
-    end = datetime.now(timezone.utc).date()
-    query = f"?startDate={end - timedelta(days=89)}&endDate={end}&minMapCount=10"
-    url = VLR if game == "valorant" else HLTV + query
+    if game == "cs2":
+        if client.blocked:
+            logging.error("CS2 client blocked")
+            return False
+        return run(game, stage)
+    url = VLR
     groups = {code: {} for code in LIMITS}
     complete = True
     try:
@@ -253,8 +220,6 @@ def collect(game, client, stage):
                 pid = row["id"]
                 if pid not in cache:
                     p = row.copy()
-                    if game == "cs2":
-                        p.update(detail(client.page("https://www.hltv.org" + p.pop("path") + query)))
                     cache[pid] = scored(game, p)
                 players.append(cache[pid])
             payload = {"game": game, "country": code, "last_updated": now(),
@@ -280,6 +245,9 @@ def search_index(game, shards):
 
 
 def publish(stage, games):
+    cache = stage / "cs2_nationality_cache.json"
+    if "cs2" in games and cache.is_file():
+        write_json(ROOT / "data" / cache.name, json.loads(cache.read_text(encoding="utf8")))
     meta_path = DATA / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf8")) if meta_path.exists() else {"games": {}}
     meta.update(last_updated=now(), countries=COUNTRIES)
@@ -321,6 +289,13 @@ def publish(stage, games):
 
 
 def run(game, stage):
+    if game == "cs2":
+        try:
+            import cs2_cito
+            return cs2_cito.run(stage, sys.modules[__name__])
+        except Exception:
+            logging.exception("CS2 Cito 采集失败，保留旧数据")
+            return False
     from curl_cffi import requests
     with requests.Session(impersonate="chrome") as session:
         return collect(game, Client(session), stage)
