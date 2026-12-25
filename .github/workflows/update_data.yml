@@ -3,6 +3,12 @@ on:
   schedule:
     - cron: '0 0 * * *' # 北京时间 08:00
   workflow_dispatch:
+    inputs:
+      cs2_window:
+        description: CS2 ranking window
+        type: choice
+        options: ['30', '90', 'all']
+        default: '90'
 
 permissions:
   contents: read
@@ -36,6 +42,9 @@ jobs:
             exit "$rc"
           fi
           echo "$rc" > "out/$GAME.status"
+          if [[ "$GAME" == cs2 && -f data/cs2_archive.json.gz ]]; then
+            cp data/cs2_archive.json.gz out/
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: shards-${{ env.GAME }}
@@ -48,6 +57,7 @@ jobs:
     timeout-minutes: 100
     env:
       GAME: cs2
+      CS2_WINDOW: ${{ inputs.cs2_window || '90' }}
     steps: *collect
 
   publish:
@@ -69,6 +79,11 @@ jobs:
         run: |
           python3 scraper/fetch_data.py --publish out
           git add -- www/data/
+          if [ -f out/cs2_archive.json.gz ]; then
+            mkdir -p data
+            cp out/cs2_archive.json.gz data/
+            git add -- data/cs2_archive.json.gz
+          fi
           if [ -f out/cs2_nationality_cache.json ]; then
             git add -- data/cs2_nationality_cache.json
           fi
