@@ -1,8 +1,10 @@
-"""Wanmei overview only. No cross-provider scores or invented reporting period."""
+"""V2.5.1 Wanmei roster and incremental detail cache."""
 import json
+import random
+import unicodedata
+from datetime import datetime, timezone
 import os
 import re
-import logging
 import time
 import tempfile
 from collections import Counter
@@ -10,8 +12,21 @@ from pathlib import Path
 from statistics import median
 from urllib.parse import urlsplit
 
+import cs2_roster as roster_api
+from cs2_roster import norm
+
+DAILY_PLAYER_BUDGET = 100
+MAX_RUNTIME_MINUTES = 20
+TIER1_REFRESH_DAYS = 3
+PRO_REFRESH_DAYS = 10
+FAILED_RETRY_HOURS = 24
+MAX_STALE_DAYS = 30
+MAX_FAILURES = 5
+ROSTER = "cs2_roster.json"
+DETAILS = "cs2_wanmei_cache.json"
+
 BASE = "https://data.wanmei.com/csgo/players"
-SOURCE = "完美世界电竞 (Rating 3.0)"
+SOURCE = "完美世界电竞"
 CACHE = "cs2_nationality_cache.json"
 MIN_POOL = 100
 TIER1_TEAMS = {
@@ -40,12 +55,6 @@ def split_boards(players):
     if not elite or len(pro) < MIN_POOL:
         raise ValueError("empty elite or incomplete Wanmei overview")
     print(f"[wanmei] elite={len(elite)} pro={len(pro)}")
-    for region, limit in (("GLOBAL", 10), ("CN", 5)):
-        for label, pool in (("before", pro), ("after", elite)):
-            rows = [p for p in pool if region == "GLOBAL" or p["Country"] == region][:limit]
-            print(f"[{region}/{label}] " + " | ".join(
-                f"{i}. {p['Name']} ({p['Team']}) {p['Power Score']:.2f}"
-                for i, p in enumerate(rows, 1)))
     return elite, pro
 
 EXTRA = dict(zip(
@@ -53,7 +62,7 @@ EXTRA = dict(zip(
     "MN US GB GB BA BA CZ SK NL BE PT RO BG BY EE LV LT IL RS ME MK XK HR HU AT CH NO IS IE IT GR SI AL MD GE AR CL PE UZ HK TW NZ ZA MY SG VN IN JO".split(), strict=True))
 
 
-def overview(page):
+def overview(page, check):
     pending = []
     def observe(r):
         host = urlsplit(r.url).hostname or ""
@@ -69,6 +78,7 @@ def overview(page):
     try:
         for _ in range(16):
             page.wait_for_timeout(1500)
+            check()
             page.mouse.wheel(0,16000)
             while pending:
                 r = pending.pop(0)
@@ -94,7 +104,7 @@ def overview(page):
         page.remove_listener("response",observe)
 
 
-def rank(rows,api):
+def overview_players(rows,api):
     players = []
     for r in rows:
         p = dict(id="wanmei-"+str(r["playerId"]),Name=r["playerName"].strip(),
@@ -111,10 +121,13 @@ def rank(rows,api):
                 raise ValueError(f"invalid {key} for {p['id']}")
             p[field] = v
         players.append(p)
-    # Rating 3.0 anchors the ordering. Other fields break differences in performance.
+    return players
+
+
+def score(players,api):
+    # Compare only the shared aggregate Rating. Never mix eADR/eKAST with raw detail stats.
     for p in players:
-        p["raw_score"] = round(70*p["Rating"] + 12*p["ADR"]/80 +
-                               10*p["KPR"]/.75 + 8*p["KAST"]/72, 5)
+        p["raw_score"] = p["Rating"]
     # Empirical midrank, anchors P0/P50/P90/P100 = 55/75/91/98.
     from bisect import bisect_left, bisect_right
     scores = sorted(p["raw_score"] for p in players)
@@ -135,107 +148,33 @@ def rank(rows,api):
     return players
 
 
-def country(page,p,codes):
-    url = BASE+"/"+p["id"].split("-")[1]
-    # Enter via the public table. Direct deep links may render an empty shell.
-    target = page.locator("table tbody").get_by_text(p["Name"],exact=True)
-    target.first.wait_for(timeout=12000)
-    if target.count()!=1:
-        raise ValueError("ambiguous player name")
-    target.click(timeout=6000)
-    try:
-        page.get_by_text("国籍",exact=True).first.wait_for(timeout=18000)
-        body = page.locator("body").inner_text()
-        names = body.partition("返回")[2].partition("战队")[0].splitlines()
-        if page.url.split("?")[0].rstrip("/") != url or p["Name"] not in names:
-            raise ValueError("detail identity mismatch")
-        label = body.partition("国籍")[2].strip().splitlines()[0].strip()
-        return codes.get(label,"UNKNOWN")
-    finally:
-        if page.url!=BASE:
-            page.go_back(wait_until="domcontentloaded",timeout=15000)
-
-
-def fill_liquipedia(players, cache, identities, counts):
-    import cs2_cito as lp
-    pending = [p for p in players if p["Country"] == "UNKNOWN"
-               and counts[p["Name"].casefold()] == 1
-               and not re.search(r"[|#<>\[\]{}:\r\n]", p["Name"])]
-    added = 0
-    for i in range(0, len(pending), lp.BATCH):
-        batch = pending[i:i+lp.BATCH]
-        time.sleep(lp.DELAY)  # Cito may have just called the same API.
-        try:
-            found = lp.lookup([p["Name"] for p in batch])
-        except Exception as exc:
-            logging.warning("[wanmei] Liquipedia batch %s: %s", i//lp.BATCH+1, exc)
-            if getattr(exc, "code", None) in (401, 403, 429):
-                break
-            continue
-        for p in batch:
-            name = p["Name"].casefold()
-            code = found.get(name)
-            if not code or not re.fullmatch("[A-Z]{2}", code):
-                continue
-            p["Country"] = cache[p["id"]] = code
-            cid = "cs2-player-player-" + p["id"].removeprefix("wanmei-")
-            if identities.get(cid, "").casefold() == name and cache.get(cid, "UNKNOWN") == "UNKNOWN":
-                cache[cid] = code
-            added += 1
-    print(f"[wanmei] Liquipedia candidates={len(pending)} added={added}")
-
-
-def collect(api,cache,identities,budget=1200):
-    from playwright.sync_api import sync_playwright
-    codes = {**EXTRA,**{v:k for k,v in api.COUNTRIES.items()}}
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel=os.getenv("PROBE_BROWSER") or None)
-        page = browser.new_page(locale="zh-CN")
-        rows = overview(page)
-        players = rank(rows,api)
-        counts = Counter(p["Name"].casefold() for p in players)
-        hits = details = 0
-        flags = {"wanmei-"+str(r["playerId"]) for r in rows if r.get("countryLogo")}
-        blocked = []
-        def watch(r):
-            if r.status in (403,429) and r.request.resource_type in ("xhr","fetch","document"):
-                blocked.append(r.status)
-        page.on("response",watch)
-        deadline = time.monotonic()+budget
-        failures = 0
-        for p in sorted(players,key=lambda p:p["id"] not in flags):
-            pid = p["id"]
-            cid = "cs2-player-player-"+pid.split("-")[1]
-            linked = identities.get(cid,"").casefold()==p["Name"].casefold()
-            code = cache.get(pid,"UNKNOWN")
-            if code=="UNKNOWN" and linked:
-                code = cache.get(cid,"UNKNOWN")
-            name = p["Name"].casefold()
-            if code=="UNKNOWN" and counts[name]==1:
-                code = cache.get(name,"UNKNOWN")
-            hits += code!="UNKNOWN"
-            if code=="UNKNOWN" and not blocked and failures<3 and time.monotonic()<deadline:
-                time.sleep(1.6)
-                try:
-                    code = country(page,p,codes)
-                    details += code!="UNKNOWN"
-                    failures = 0
-                except Exception as exc:
-                    logging.warning("%s %s",pid,str(exc).splitlines()[0])
-                    failures += 1
-                    if "HTTP 429" in str(exc) or "HTTP 403" in str(exc):
-                        failures = 3
-            if code!="UNKNOWN":
-                p["Country"] = cache[pid] = code
-                if linked and cache.get(cid,"UNKNOWN")=="UNKNOWN":
-                    cache[cid] = code
-        if blocked:
-            print("::warning::[wanmei] detail HTTP",blocked[0])
-        browser.close()
-    print(f"[wanmei] cache={hits} detail={details}")
-    fill_liquipedia(players,cache,identities,counts)
-    print("[wanmei] known",sum(p["Country"]!="UNKNOWN" for p in players),"/",len(players))
-    return players
+def parse(text):
+    text = text.partition("返回")[2].partition("基础信息")[0]
+    lines = [unicodedata.normalize("NFKC",s).strip() for s in text.splitlines() if s.strip()]
+    def after(label):
+        return lines[lines.index(label)+1] if label in lines[:-1] else ""
+    team = after("战队")
+    nick = lines[lines.index("战队")-1] if "战队" in lines else ""
+    nation = after("国籍")
+    vals = {"国籍":nation if re.search(r"[一-龥]",nation) and nation not in
+            ("姓名","未知","暂无","未标注","战队","奖金") else None}
+    for k,limit in (("ADR",300),("KPR",4),("DPR",2),("KAST",100)):
+        val = next((lines[i-1] for i,s in enumerate(lines) if i and s.endswith("("+k+")")), "")
+        vals[k] = None
+        if re.fullmatch(r"\d+(?:\.\d+)?%?",val) and (k!="KAST" or val.endswith("%")):
+            v = float(val.rstrip("%"))
+            if 0 <= v <= limit:
+                vals[k] = v
+    m = re.search(r"(?m)^(\d+)\s*张地图$", "\n".join(lines))
+    vals["maps"] = int(m[1]) if m and int(m[1]) else None
+    # Exact layout: T value, T label, grade, overall, CT value, CT label.
+    vals["Rating"] = None
+    if "T阵营RATING" in lines and "CT阵营RATING" in lines:
+        i,j = lines.index("T阵营RATING"),lines.index("CT阵营RATING")
+        middle = lines[i+1:j-1]
+        if middle and re.fullmatch(r"\d+\.\d+",middle[-1]) and 0<float(middle[-1])<4:
+            vals["Rating"] = float(middle[-1])
+    return nick,team,vals
 
 
 def load(path):
@@ -243,10 +182,12 @@ def load(path):
 
 
 def stage_board(stage,api,players,game,stamp):
+    bases = sorted({p["metric_basis"] for p in players})
     common = dict(game=game,last_updated=stamp,source=SOURCE,source_url=BASE,
                   tier1_only=game=="cs2",tier_basis="club_whitelist",
-                  metric_basis="overview_e",rating_type="3.0",eligible_count=len(players),
-                  metric_fields={"KPR":"ekpr","ADR":"eadr","KAST":"ekast","Rating":"rating3"})
+                  metric_basis=bases[0] if len(bases)==1 else "mixed_by_player",
+                  scoring_basis="overall_rating_percentile",rating_type="see_player",
+                  eligible_count=len(players))
     for code,limit in api.LIMITS.items():
         rows = [p for p in players if code=="GLOBAL" or p["Country"]==code][:limit]
         api.write_json(stage/game/f"{code}.json",dict(common,country=code,limit=limit,
@@ -283,55 +224,232 @@ def valid(stage,api):
         return False
 
 
+class StopBatch(Exception):
+    pass
+
+
+def club(name):
+    key = " ".join(norm(name).split())
+    return re.sub(r"[\s.'’_-]", "", norm(TEAM_ALIASES.get(key,key)))
+
+
+def age(stamp, now):
+    return (now-datetime.fromisoformat(stamp)).total_seconds()/3600 if stamp else float("inf")
+
+
+def schedule(roster, cache, now):
+    queue = []
+    for pid,r in roster.items():
+        item = cache.get(pid,{})
+        if age(item.get("last_failure"),now)<FAILED_RETRY_HOURS:
+            continue
+        p = item.get("player",{})
+        hours = age(item.get("last_success"),now)
+        missing = not p or norm(p["Name"])!=norm(r["Name"]) or hours>24*MAX_STALE_DAYS
+        t1 = tier_group(p.get("Team",r["Team"]))=="T1" or tier_group(r["Team"])=="T1"
+        due = hours>=24*(TIER1_REFRESH_DAYS if t1 else PRO_REFRESH_DAYS)
+        changed = p and club(p.get("roster_team"))!=club(r["Team"])
+        if missing and t1:
+            level = 0
+        elif (missing or due) and r["Country"] in ("CN","UNKNOWN"):
+            level = 1
+        elif changed:
+            level = 2
+        elif missing or due:
+            level = 3 if t1 else 4
+        else:
+            continue
+        # Never let a repeatedly failing ID monopolize the first slots.
+        queue.append((level, bool(item.get("last_failure")), not missing,
+                      r["Country"]!="CN", r["in_overview"], item.get("last_attempt",""), pid))
+    queue.sort()
+    counts = Counter(x[0] for x in queue)
+    print("[queue]", " ".join(f"P{i}={counts[i]}" for i in range(5)),
+          f"budget={DAILY_PLAYER_BUDGET}")
+    return [roster[x[-1]] for x in queue[:DAILY_PLAYER_BUDGET]]
+
+
+class Reader:
+    def __init__(self,page,deadline):
+        self.page, self.deadline = page,deadline
+        self.blocked = None
+        page.on("response",self.observe)
+
+    def observe(self,r):
+        host = urlsplit(r.url).hostname or ""
+        if r.status in (401,403,429) and any(host==d or host.endswith("."+d)
+                for d in ("wanmei.com","wmpvp.com","pwesports.cn")):
+            if r.status==429 or r.request.resource_type in ("xhr","fetch","document"):
+                if self.blocked != 429:
+                    self.blocked = r.status
+
+    def check(self):
+        if self.blocked:
+            raise StopBatch(f"HTTP {self.blocked}")
+        if time.monotonic()>=self.deadline:
+            raise StopBatch("time budget")
+
+    def timeout(self,limit):
+        self.check()
+        return max(1,min(limit,int(1000*(self.deadline-time.monotonic()))))
+
+    def detail(self,r):
+        self.check()
+        time.sleep(min(random.uniform(1.5,3),max(0,self.deadline-time.monotonic())))
+        url = BASE+"/"+r["id"].removeprefix("wanmei-")
+        page = self.page
+        response = page.goto(url,wait_until="domcontentloaded",timeout=self.timeout(18000))
+        self.check()
+        if not response or not response.ok:
+            raise ValueError(f"HTTP {response and response.status}")
+        page.wait_for_function(
+            r"""() => /返回[\s\S]*?战队[\s\S]*?张地图[\s\S]*?基础信息/.test(document.body.innerText)""",
+            timeout=self.timeout(12500))
+        text = page.locator("body").inner_text(timeout=self.timeout(3000))
+        self.check()
+        if page.url.split("?")[0].rstrip("/")!=url:
+            raise ValueError("unexpected redirect")
+        name,team,fields = parse(text)
+        flags = roster_api.identify(r,"wanmei-"+urlsplit(page.url).path.strip("/").split("/")[-1],
+                                    name,team,club)
+        if not fields["maps"] or any(fields[k] is None for k in ("Rating","KPR","ADR","DPR","KAST")):
+            raise ValueError("incomplete stats")
+        nation = fields.pop("国籍")
+        return dict(id=r["id"],Name=name,Team=team,source="wanmei",metric_basis="detail",
+                    rating_type=None,country_zh=nation,rounds=None,**{"HS%":None},**flags,**fields)
+
+
+def refresh(reader, queue, cache, countries, codes, save):
+    success = failures = streak = 0
+    start = time.monotonic()
+    for r in queue:
+        pid = r["id"]
+        try:
+            reader.check()
+            try:
+                p = reader.detail(r)
+            finally:
+                reader.check()
+        except StopBatch as exc:
+            print(f"::warning::[breaker] {exc}")
+            break
+        except Exception as exc:
+            failures += 1
+            streak += 1
+            stamp = datetime.now(timezone.utc).isoformat()
+            item = cache.setdefault(pid,{})
+            item.update(last_failure=stamp,last_attempt=stamp,fail_count=item.get("fail_count",0)+1)
+            print(f"[retry] {pid} {r['Name']} {str(exc)[:90]!r}")
+            if streak>=MAX_FAILURES:
+                print(f"::warning::[breaker] consecutive_failures={streak}")
+                break
+        else:
+            stamp = datetime.now(timezone.utc).isoformat()
+            code = codes.get(p["country_zh"])
+            if code:
+                countries[pid] = r["Country"] = code
+                cid = r.get("cito_id")
+                if cid and countries.get(cid,"UNKNOWN")=="UNKNOWN":
+                    countries[cid] = code
+            p["Country"] = r["Country"]
+            p["last_success"] = stamp
+            cache[pid] = dict(player=p,last_success=stamp,last_attempt=stamp,fail_count=0)
+            if p["transfer_pending"] or p["ex_team"]:
+                print(f"[identity] {pid} {r['Team']} -> {p['Team']} transfer_pending={p['transfer_pending']} ex_team={p['ex_team']}")
+            streak = 0
+            success += 1
+        if (success+failures)%10==0:
+            save()
+            print(f"[progress] attempted={success+failures} success={success} failed={failures}")
+    save()
+    print(f"[daily] success={success} failed={failures} elapsed={time.monotonic()-start:.1f}s")
+    return success
+
+
+def merge(rows, roster, cache, now, api):
+    pool = {p["id"]:dict(p,Country=roster[p["id"]]["Country"]) for p in rows}
+    detail = expired = 0
+    for pid,item in cache.items():
+        r,p = roster.get(pid),item.get("player")
+        if not r or not p or norm(p["Name"])!=norm(r["Name"]):
+            continue
+        if age(item["last_success"],now)>MAX_STALE_DAYS*24:
+            expired += 1
+            continue
+        if p["maps"]<10 or p["id"]!=pid or p["metric_basis"]!="detail":
+            continue
+        if r["ambiguous"] and club(p["Team"])!=club(r["Team"]) and not p["ex_team"]:
+            continue
+        code = r["Country"] if r["Country"]!="UNKNOWN" else p["Country"]
+        pool[pid] = dict(p,Country=code)
+        detail += 1
+    print(f"[database] detail={detail} overview_only={len(pool)-detail} expired={expired} total={len(pool)}")
+    return score(list(pool.values()),api)
+
+
+def read_dict(path):
+    obj = load(path) if path.exists() else {}
+    if not isinstance(obj,dict):
+        raise ValueError(f"invalid {path.name}")
+    return obj
+
+
 def run(stage,api):
     import cs2_cito
+    from playwright.sync_api import sync_playwright
+    deadline = time.monotonic()+MAX_RUNTIME_MINUTES*60
     stage.mkdir(parents=True,exist_ok=True)
+    data = api.ROOT/"data"
+    countries = read_dict(data/CACHE)
+    if not all(isinstance(v,str) and re.fullmatch("UNKNOWN|[A-Z]{2}",v) for v in countries.values()):
+        raise ValueError("invalid nationality cache")
+    cache = read_dict(data/DETAILS)
+    old = read_dict(data/ROSTER)
+    tables = roster_api.archive_tables(api,cs2_cito)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel=os.getenv("PROBE_BROWSER") or None)
+        try:
+            reader = Reader(browser.new_page(locale="zh-CN",timezone_id="UTC"),deadline)
+            rows = overview_players(overview(reader.page,reader.check),api)
+            reader.check()
+            roster = roster_api.build(tables,rows,old,countries)
+            codes = {**EXTRA,**{v:k for k,v in api.COUNTRIES.items()}}
+            def save():
+                api.write_json(stage/ROSTER,roster)
+                api.write_json(stage/DETAILS,cache)
+                api.write_json(stage/CACHE,countries)
+            save()
+            queue = schedule(roster,cache,datetime.now(timezone.utc))
+            added = refresh(reader,queue,cache,countries,codes,save)
+            if queue and added == 0:
+                raise ValueError("no successful detail refresh; retaining both boards")
+        finally:
+            browser.close()
+    players = merge(rows,roster,cache,datetime.now(timezone.utc),api)
+    known = sum(p["Country"]!="UNKNOWN" for p in players)
+    previous = read_dict(api.DATA/"cs2_pro/search_index.json").get("players",[])
+    prior_known = sum(p.get("Country")!="UNKNOWN" for p in previous)
+    print(f"[wanmei] known={known}/{len(players)}")
+    if known<max(.4*len(players),.8*prior_known) or len(players)<.8*len(previous):
+        raise ValueError("unexpected coverage drop; keep previous boards")
+    elite,pro = split_boards(players)
+    stamp = api.now()
     with tempfile.TemporaryDirectory(dir=stage) as tmp:
         scratch = Path(tmp)
-        ids = {}
-        try:
-            _, tables = cs2_cito.download()
-            tables = cs2_cito.archive(api.ROOT/"data"/cs2_cito.ARCHIVE, tables,
-                                      cs2_cito.datetime.now(cs2_cito.timezone.utc))
-            ids = {r["player_id"]:r["player_name"] for r in tables[2]}
-        except Exception:
-            logging.exception("Cito archive unavailable; continuing Wanmei")
-        cache_path = api.ROOT/"data"/CACHE
-        cache = load(cache_path) if cache_path.exists() else {}
-        if not isinstance(cache,dict) or not all(isinstance(v,str) and
-                re.fullmatch(r"UNKNOWN|[A-Z]{2}",v) for v in cache.values()):
-            raise ValueError("Invalid country cache")
-        try:
-            players = collect(api,cache,ids)
-            known = sum(p["Country"]!="UNKNOWN" for p in players)
-            old_known = 0
-            for game in ("cs2_pro","cs2"):
-                previous = api.DATA/game/"search_index.json"
-                if previous.exists() and (old := load(previous)).get("source")==SOURCE:
-                    old_known = sum(p.get("Country")!="UNKNOWN" for p in old["players"])
-                    break
-            if known < max(.4*len(players),.8*old_known):
-                raise ValueError(f"insufficient country coverage {known}/{len(players)}")
-            elite, pro = split_boards(players)
-            stamp = api.now()
-            stage_board(scratch,api,elite,"cs2",stamp)
-            stage_board(scratch,api,pro,"cs2_pro",stamp)
-            if not valid(scratch,api):
-                raise ValueError("invalid paired boards")
-            for game in ("cs2","cs2_pro"):
-                (scratch/game).rename(stage/game)
-            return True
-        except Exception as exc:
-            print(f"::warning::[wanmei] {str(exc).splitlines()[:1]} 保留旧主榜")
-            return False
-        finally:
-            api.write_json(stage/CACHE,cache)
+        stage_board(scratch,api,elite,"cs2",stamp)
+        stage_board(scratch,api,pro,"cs2_pro",stamp)
+        if not valid(scratch,api):
+            raise ValueError("invalid paired boards")
+        for game in ("cs2","cs2_pro"):
+            (scratch/game).rename(stage/game)
+    return True
 
 
 if __name__=="__main__":
     import fetch_data as api
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
-        if not run(stage,api):
-            print("::warning::partial collection")
+        run(stage,api)
         api.publish(stage,["cs2"])
+        for file in (ROSTER,DETAILS):
+            api.write_json(api.ROOT/"data"/file,load(stage/file))
