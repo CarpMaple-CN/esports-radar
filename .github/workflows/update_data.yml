@@ -93,6 +93,15 @@ jobs:
           if [ -f out/cs2_nationality_cache.json ]; then
             git add -- data/cs2_nationality_cache.json
           fi
+          for file in cs2_roster.json cs2_wanmei_cache.json; do
+            if [ -f "out/$file" ]; then
+              mkdir -p data
+              python3 -m json.tool "out/$file" > /dev/null
+              cp "out/$file" "data/$file.tmp"
+              mv "data/$file.tmp" "data/$file"
+              git add -- "data/$file"
+            fi
+          done
       - name: Commit and push
         run: |
           set -euo pipefail
